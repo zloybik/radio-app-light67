@@ -1,0 +1,1297 @@
+"""Radio APP Light 67 — Ultra-lightweight Music & Radio player for gamers.
+
+Zero Chromium, zero Electron, zero GPU compositing, zero-render sleep when
+minimized. Native Windows 11 dark titlebar, clickable seekbar, EQ presets
+(FLAT/BASS/GAMING/NIGHT), next-track pre-resolve, and dual-process RAM trim.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import random
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, simpledialog
+from typing import Dict, List, Optional, Tuple
+
+from discord_rpc import DiscordRPC
+from engine import MpvEngine, enable_win11_efficiency_mode
+from hotkeys import GlobalHotkeys
+from providers import (
+    BUILTIN_RADIO_STATIONS,
+    Track,
+    fetch_radiomedved_channels,
+    fetch_radiomedved_now_playing,
+    load_config,
+    load_favorites,
+    resolve_playable_stream,
+    resolve_spotify_input,
+    save_config,
+    save_favorites,
+    search_radio_browser,
+    search_soundcloud,
+)
+
+# Obsidian Gamer Palette
+BG_ROOT = "#090b10"
+BG_CARD = "#10141e"
+BG_LIST = "#0d1018"
+BG_INPUT = "#151b28"
+BG_BTN = "#181f2e"
+BG_BTN_HOVER = "#232d42"
+BORDER_SUBTLE = "#1e2638"
+
+FG_TEXT = "#f0f4fa"
+FG_DIM = "#7e8a9f"
+FG_MUTED = "#556075"
+
+ACCENT_CYAN = "#00e5ff"
+ACCENT_GREEN = "#3ee68a"
+ACCENT_SPOTIFY = "#1db954"
+ACCENT_SC = "#ff6a00"
+ACCENT_RADIO = "#ff4757"
+ACCENT_GOLD = "#f5c542"
+ACCENT_PURPLE = "#a87ffb"
+ACCENT_DISCORD = "#5865f2"
+
+FONT_BRAND = ("Segoe UI", 11, "bold")
+FONT_MAIN = ("Segoe UI", 10)
+FONT_BOLD = ("Segoe UI", 9, "bold")
+FONT_TITLE = ("Segoe UI", 10, "bold")
+FONT_SMALL = ("Segoe UI", 8)
+FONT_MONO = ("Consolas", 8)
+
+
+def set_below_normal_priority() -> None:
+    """Lower UI process priority so games always get 100% CPU scheduling."""
+    if os.name == "nt":
+        try:
+            BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+        except Exception:
+            pass
+
+
+def apply_win11_dark_titlebar(root: tk.Tk) -> None:
+    """Enable native Windows 10/11 dark titlebar & obsidian caption color (0% GPU)."""
+    if os.name != "nt":
+        return
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        if not hwnd:
+            hwnd = root.winfo_id()
+        dwmapi = ctypes.windll.dwmapi
+        dark_val = ctypes.c_int(1)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE (20 on Win11 / newer Win10, 19 on older Win10)
+        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+        # DWMWA_CAPTION_COLOR = 35 (COLORREF is 0x00BBGGRR -> #10141e => 0x001E1410)
+        caption_color = ctypes.c_int(0x001E1410)
+        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
+    except Exception:
+        pass
+
+
+def fmt_time(sec: float) -> str:
+    if sec <= 0:
+        return "0:00"
+    s = int(sec)
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def bind_hover(btn: tk.Button, normal_bg: str, hover_bg: str) -> None:
+    btn.bind("<Enter>", lambda _e: btn.configure(bg=hover_bg))
+    btn.bind("<Leave>", lambda _e: btn.configure(bg=normal_bg))
+
+
+class Light67App:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Radio APP Light 67")
+        self.root.geometry("680x560")
+        self.root.minsize(600, 440)
+        self.root.configure(bg=BG_ROOT)
+
+        self.compact_mode = False
+        self.normal_geometry = "680x560"
+        self._window_minimized = False
+
+        # Persistent config
+        self.config = load_config()
+        self.shuffle_enabled: bool = bool(self.config.get("shuffle", False))
+        self.repeat_mode: str = str(self.config.get("repeat", "all"))
+        self.eq_mode: str = str(self.config.get("eq", "FLAT"))
+        self.rpc_enabled: bool = bool(self.config.get("discord_rpc", False))
+        self.rpc = DiscordRPC(client_id=str(self.config.get("discord_client_id", "")))
+        self.sleep_minutes: int = 0
+        self._sleep_job: Optional[str] = None
+        self._ram_job: Optional[str] = None
+        self._progress_job: Optional[str] = None
+
+        # Stream pre-resolve cache: track.url -> (stream_url, ua, timestamp)
+        self._stream_cache: Dict[str, Tuple[str, str, float]] = {}
+
+        # State
+        self.active_tab = "radio"
+        self.tab_tracks: dict[str, List[Track]] = {
+            "radio": list(BUILTIN_RADIO_STATIONS),
+            "spotify": [],
+            "soundcloud": [],
+            "favs": load_favorites(),
+        }
+        self.current_playlist: List[Track] = list(BUILTIN_RADIO_STATIONS)
+        self.current_index: int = -1
+        self.current_track: Optional[Track] = None
+        self._play_token: int = 0
+        self._medved_poll_job: Optional[str] = None
+
+        # Audio engine
+        self.engine = MpvEngine(
+            on_track_end=self._on_engine_track_end,
+            on_metadata=self._on_engine_metadata,
+            on_state=self._on_engine_state,
+            initial_volume=int(self.config.get("volume", 75)),
+            initial_eq=self.eq_mode,
+        )
+
+        self._build_ui()
+        apply_win11_dark_titlebar(self.root)
+        self._start_engine_and_hotkeys()
+        self._render_list()
+        self._refresh_medved_channels_async()
+
+        # Minimize/restore zero-render sleep hooks
+        self.root.bind("<Unmap>", self._on_minimize)
+        self.root.bind("<Map>", self._on_restore)
+
+        self.root.after(1500, self._trim_ram_quietly)
+        self._schedule_ram_update()
+        self._schedule_progress_update()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ------------------------------------------------------------------ UI --
+    def _build_ui(self) -> None:
+        # Top Header Bar
+        self.header_frame = tk.Frame(
+            self.root, bg=BG_CARD, padx=14, pady=9,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        self.header_frame.pack(fill=tk.X)
+
+        tk.Label(
+            self.header_frame,
+            text="LIGHT 67",
+            bg=BG_CARD,
+            fg=ACCENT_CYAN,
+            font=FONT_BRAND,
+        ).pack(side=tk.LEFT)
+
+        self.ram_var = tk.StringVar(value="  •  -- MB  |  0% GPU")
+        tk.Label(
+            self.header_frame,
+            textvariable=self.ram_var,
+            bg=BG_CARD,
+            fg=ACCENT_GREEN,
+            font=FONT_MONO,
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        # Header Right Pills
+        self.btn_compact = tk.Button(
+            self.header_frame,
+            text="GAME BAR",
+            command=self.toggle_compact_mode,
+            bg=BG_BTN,
+            fg=ACCENT_CYAN,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_CYAN,
+            relief=tk.FLAT,
+            font=FONT_BOLD,
+            padx=9,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_compact.pack(side=tk.RIGHT)
+        bind_hover(self.btn_compact, BG_BTN, BG_BTN_HOVER)
+
+        self.btn_trim = tk.Button(
+            self.header_frame,
+            text="⚡ RAM",
+            command=self._trim_ram_manual,
+            bg=BG_BTN,
+            fg=ACCENT_GREEN,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_GREEN,
+            relief=tk.FLAT,
+            font=FONT_SMALL,
+            padx=7,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_trim.pack(side=tk.RIGHT, padx=(0, 5))
+        bind_hover(self.btn_trim, BG_BTN, BG_BTN_HOVER)
+
+        self.btn_eq = tk.Button(
+            self.header_frame,
+            text=f"EQ: {self.eq_mode}",
+            command=self.cycle_eq,
+            bg=BG_BTN,
+            fg=ACCENT_PURPLE if self.eq_mode != "FLAT" else FG_DIM,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_PURPLE,
+            relief=tk.FLAT,
+            font=FONT_SMALL,
+            padx=7,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_eq.pack(side=tk.RIGHT, padx=(0, 5))
+        bind_hover(self.btn_eq, BG_BTN, BG_BTN_HOVER)
+
+        self.btn_sleep = tk.Button(
+            self.header_frame,
+            text="⏱ OFF",
+            command=self.cycle_sleep_timer,
+            bg=BG_BTN,
+            fg=FG_DIM,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_GOLD,
+            relief=tk.FLAT,
+            font=FONT_SMALL,
+            padx=7,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_sleep.pack(side=tk.RIGHT, padx=(0, 5))
+        bind_hover(self.btn_sleep, BG_BTN, BG_BTN_HOVER)
+
+        self.btn_rpc = tk.Button(
+            self.header_frame,
+            text="RPC: ON" if self.rpc_enabled else "RPC: OFF",
+            command=self.toggle_discord_rpc,
+            bg=BG_BTN,
+            fg=ACCENT_DISCORD if self.rpc_enabled else FG_MUTED,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_DISCORD,
+            relief=tk.FLAT,
+            font=FONT_SMALL,
+            padx=7,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_rpc.pack(side=tk.RIGHT, padx=(0, 5))
+        bind_hover(self.btn_rpc, BG_BTN, BG_BTN_HOVER)
+        self.btn_rpc.bind("<Button-3>", lambda _e: self._prompt_discord_client_id())
+
+        # Main Body (hidden in compact Game Bar mode)
+        self.body_frame = tk.Frame(self.root, bg=BG_ROOT)
+        self.body_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(10, 6))
+
+        # Tabs Row with Accent Underlines
+        tabs_row = tk.Frame(self.body_frame, bg=BG_ROOT)
+        tabs_row.pack(fill=tk.X, pady=(0, 10))
+
+        self.tab_buttons: dict[str, tk.Button] = {}
+        self.tab_bars: dict[str, tk.Frame] = {}
+        tab_defs = [
+            ("radio", "RADIO / MEDVED", ACCENT_RADIO),
+            ("spotify", "SPOTIFY", ACCENT_SPOTIFY),
+            ("soundcloud", "SOUNDCLOUD", ACCENT_SC),
+            ("favs", "FAVS ★", ACCENT_GOLD),
+        ]
+        for idx, (key, label, color) in enumerate(tab_defs):
+            col = tk.Frame(tabs_row, bg=BG_ROOT)
+            col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0 if idx == 0 else 5, 0))
+            btn = tk.Button(
+                col,
+                text=label,
+                command=lambda k=key: self.switch_tab(k),
+                bg=BG_CARD,
+                fg=FG_DIM,
+                activebackground=BG_BTN_HOVER,
+                activeforeground=color,
+                relief=tk.FLAT,
+                font=FONT_BOLD,
+                pady=7,
+                cursor="hand2",
+            )
+            btn.pack(fill=tk.X)
+            bar = tk.Frame(col, bg=BORDER_SUBTLE, height=2)
+            bar.pack(fill=tk.X)
+            self.tab_buttons[key] = btn
+            self.tab_bars[key] = bar
+
+        # Search / URL Card
+        self.search_frame = tk.Frame(
+            self.body_frame, bg=BG_CARD, padx=8, pady=6,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        self.search_frame.pack(fill=tk.X, pady=(0, 6))
+
+        self.search_var = tk.StringVar()
+        self.search_entry = tk.Entry(
+            self.search_frame,
+            textvariable=self.search_var,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=ACCENT_CYAN,
+            relief=tk.FLAT,
+            font=FONT_MAIN,
+        )
+        self.search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 8))
+        self.search_entry.bind("<Return>", lambda _e: self.on_search())
+
+        self.btn_search = tk.Button(
+            self.search_frame,
+            text="НАЙТИ",
+            command=self.on_search,
+            bg=ACCENT_CYAN,
+            fg="#071017",
+            activebackground="#5cf0ff",
+            relief=tk.FLAT,
+            font=FONT_BOLD,
+            padx=14,
+            pady=4,
+            cursor="hand2",
+        )
+        self.btn_search.pack(side=tk.LEFT, padx=(0, 5))
+
+        self.btn_extra = tk.Button(
+            self.search_frame,
+            text="+ URL",
+            command=self.on_extra_action,
+            bg=BG_BTN,
+            fg=FG_TEXT,
+            activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT,
+            font=FONT_BOLD,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.btn_extra.pack(side=tk.LEFT)
+        bind_hover(self.btn_extra, BG_BTN, BG_BTN_HOVER)
+
+        # Context Hint Label
+        self.hint_var = tk.StringVar()
+        tk.Label(
+            self.body_frame,
+            textvariable=self.hint_var,
+            bg=BG_ROOT,
+            fg=FG_DIM,
+            font=FONT_SMALL,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 5))
+
+        # Track List Card
+        list_wrap = tk.Frame(
+            self.body_frame, bg=BG_LIST,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        list_wrap.pack(fill=tk.BOTH, expand=True)
+
+        scrollbar = tk.Scrollbar(list_wrap, bg=BG_CARD, troughcolor=BG_ROOT, relief=tk.FLAT)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.listbox = tk.Listbox(
+            list_wrap,
+            bg=BG_LIST,
+            fg=FG_TEXT,
+            selectbackground="#1c273b",
+            selectforeground=ACCENT_CYAN,
+            activestyle="none",
+            relief=tk.FLAT,
+            highlightthickness=0,
+            font=FONT_MAIN,
+            yscrollcommand=scrollbar.set,
+        )
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=6, pady=6)
+        scrollbar.config(command=self.listbox.yview)
+
+        self.listbox.bind("<Double-Button-1>", lambda _e: self.play_selected())
+        self.listbox.bind("<Return>", lambda _e: self.play_selected())
+        self.listbox.bind("<Button-3>", self._on_list_right_click)
+
+        # Right-click context menu
+        self.ctx_menu = tk.Menu(
+            self.root, tearoff=0, bg=BG_CARD, fg=FG_TEXT,
+            activebackground=BG_BTN_HOVER, activeforeground=ACCENT_CYAN,
+            relief=tk.FLAT, font=FONT_SMALL,
+        )
+        self.ctx_menu.add_command(label="▶  Воспроизвести", command=self.play_selected)
+        self.ctx_menu.add_command(label="★  В избранное / убрать", command=self._toggle_fav_selected)
+        self.ctx_menu.add_command(label="📋 Копировать название", command=self._copy_selected_name)
+
+        # Bottom Player Card (always visible, even in Game Bar mode)
+        self.player_frame = tk.Frame(
+            self.root, bg=BG_CARD, padx=14, pady=10,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        self.player_frame.pack(fill=tk.X, side=tk.BOTTOM)
+
+        # Now Playing Row + Time/LIVE Badge
+        top_info = tk.Frame(self.player_frame, bg=BG_CARD)
+        top_info.pack(fill=tk.X)
+
+        self.now_title_var = tk.StringVar(value="Готов к работе — выбери станцию или трек")
+        tk.Label(
+            top_info,
+            textvariable=self.now_title_var,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            font=FONT_TITLE,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.time_var = tk.StringVar(value="")
+        self.time_label = tk.Label(
+            top_info,
+            textvariable=self.time_var,
+            bg=BG_CARD,
+            fg=FG_DIM,
+            font=FONT_MONO,
+            anchor="e",
+        )
+        self.time_label.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.now_sub_var = tk.StringVar(
+            value="Hotkeys: Ctrl+Alt+Space (Play) • ←/→ (Track) • ↑/↓ (Vol) • M (Mute)"
+        )
+        tk.Label(
+            self.player_frame,
+            textvariable=self.now_sub_var,
+            bg=BG_CARD,
+            fg=ACCENT_CYAN,
+            font=FONT_SMALL,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(1, 6))
+
+        # Clickable Minimal Seekbar (5px tall, 0% GPU, updates 1x/sec only when visible)
+        self.seek_canvas = tk.Canvas(
+            self.player_frame,
+            height=5,
+            bg=BG_INPUT,
+            highlightthickness=0,
+            cursor="hand2",
+        )
+        self.seek_canvas.pack(fill=tk.X, pady=(0, 8))
+        self.seek_fill = self.seek_canvas.create_rectangle(0, 0, 0, 5, fill=ACCENT_CYAN, width=0)
+        self.seek_canvas.bind("<Button-1>", self._on_seek_click)
+
+        # Controls Row
+        ctrl = tk.Frame(self.player_frame, bg=BG_CARD)
+        ctrl.pack(fill=tk.X)
+
+        def mk_btn(text: str, cmd, fg: str = FG_TEXT, width: int = 3) -> tk.Button:
+            b = tk.Button(
+                ctrl,
+                text=text,
+                command=cmd,
+                bg=BG_BTN,
+                fg=fg,
+                activebackground=BG_BTN_HOVER,
+                activeforeground=ACCENT_CYAN,
+                relief=tk.FLAT,
+                font=FONT_BOLD,
+                width=width,
+                pady=4,
+                cursor="hand2",
+            )
+            b.pack(side=tk.LEFT, padx=(0, 4))
+            bind_hover(b, BG_BTN, BG_BTN_HOVER)
+            return b
+
+        mk_btn("⏮", self.play_prev, width=3)
+        mk_btn("-10", lambda: self.engine.seek(-10), fg=FG_DIM, width=3)
+        self.btn_play = mk_btn("▶", self.toggle_play_pause, fg=ACCENT_CYAN, width=4)
+        mk_btn("+10", lambda: self.engine.seek(10), fg=FG_DIM, width=3)
+        mk_btn("⏭", self.play_next, width=3)
+        mk_btn("⏹", self.stop_playback, width=3)
+        self.btn_shuffle = mk_btn(
+            "🔀",
+            self.toggle_shuffle,
+            fg=ACCENT_CYAN if self.shuffle_enabled else FG_MUTED,
+            width=3,
+        )
+        self.btn_repeat = mk_btn(
+            "🔂" if self.repeat_mode == "one" else "🔁",
+            self.toggle_repeat,
+            fg=ACCENT_CYAN if self.repeat_mode == "one" else FG_MUTED,
+            width=3,
+        )
+        self.btn_fav = mk_btn("★", self.toggle_favorite_current, fg=ACCENT_GOLD, width=3)
+
+        # Volume on the right
+        vol_box = tk.Frame(ctrl, bg=BG_CARD)
+        vol_box.pack(side=tk.RIGHT)
+
+        self.btn_mute = tk.Button(
+            vol_box,
+            text="🔊",
+            command=self.toggle_mute,
+            bg=BG_CARD,
+            fg=FG_TEXT,
+            activebackground=BG_CARD,
+            relief=tk.FLAT,
+            font=FONT_MAIN,
+            cursor="hand2",
+        )
+        self.btn_mute.pack(side=tk.LEFT, padx=(4, 2))
+
+        init_vol = int(self.config.get("volume", 75))
+        self.vol_var = tk.IntVar(value=init_vol)
+        self.vol_slider = tk.Scale(
+            vol_box,
+            from_=0,
+            to=120,
+            orient=tk.HORIZONTAL,
+            variable=self.vol_var,
+            command=self._on_volume_slide,
+            bg=BG_CARD,
+            fg=FG_DIM,
+            troughcolor=BG_INPUT,
+            activebackground=ACCENT_CYAN,
+            highlightthickness=0,
+            showvalue=False,
+            length=100,
+            sliderlength=12,
+            cursor="hand2",
+        )
+        self.vol_slider.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.vol_label = tk.Label(
+            vol_box,
+            text=f"{init_vol}%",
+            bg=BG_CARD,
+            fg=FG_DIM,
+            font=FONT_MONO,
+            width=4,
+            anchor="e",
+        )
+        self.vol_label.pack(side=tk.LEFT)
+
+        self._update_tab_styles()
+
+    def _start_engine_and_hotkeys(self) -> None:
+        try:
+            self.engine.start()
+        except Exception as exc:
+            messagebox.showerror("Light 67 — Audio Engine", str(exc))
+
+        self.hotkeys = GlobalHotkeys(
+            {
+                "play_pause": lambda: self.root.after(0, self.toggle_play_pause),
+                "next": lambda: self.root.after(0, self.play_next),
+                "prev": lambda: self.root.after(0, self.play_prev),
+                "vol_up": lambda: self.root.after(0, lambda: self.change_volume(5)),
+                "vol_down": lambda: self.root.after(0, lambda: self.change_volume(-5)),
+                "mute": lambda: self.root.after(0, self.toggle_mute),
+            }
+        )
+        self.hotkeys.start()
+        if self.rpc_enabled:
+            threading.Thread(target=lambda: self.rpc.set_enabled(True), daemon=True).start()
+
+    # -------------------------------------------------------------- Tabs ----
+    def switch_tab(self, tab: str) -> None:
+        self.active_tab = tab
+        self._update_tab_styles()
+        self._render_list()
+
+    def _update_tab_styles(self) -> None:
+        colors = {
+            "radio": ACCENT_RADIO,
+            "spotify": ACCENT_SPOTIFY,
+            "soundcloud": ACCENT_SC,
+            "favs": ACCENT_GOLD,
+        }
+        hints = {
+            "radio": "Радио Медведь (radiomedved.ru) + пресеты. Введи название для поиска по 30,000+ станций.",
+            "spotify": "Вставь ссылку Spotify (трек/плейлист/альбом) ИЛИ введи название — ищет студийные оригиналы + SoundCloud.",
+            "soundcloud": "Прямой поиск по SoundCloud ИЛИ ссылка на трек/плейлист soundcloud.com.",
+            "favs": "Избранные станции и треки. ПКМ по треку или ★ в плеере — добавить/удалить.",
+        }
+        for key, btn in self.tab_buttons.items():
+            if key == self.active_tab:
+                btn.configure(bg=BG_BTN, fg=FG_TEXT)
+                self.tab_bars[key].configure(bg=colors[key])
+            else:
+                btn.configure(bg=BG_CARD, fg=FG_DIM)
+                self.tab_bars[key].configure(bg=BORDER_SUBTLE)
+
+        self.hint_var.set(hints[self.active_tab])
+        if self.active_tab == "radio":
+            self.btn_extra.configure(text="+ URL")
+            self.btn_search.configure(text="НАЙТИ", bg=ACCENT_RADIO, fg=FG_TEXT)
+        elif self.active_tab == "spotify":
+            self.btn_extra.configure(text="БУФЕР")
+            self.btn_search.configure(text="ЗАГРУЗИТЬ", bg=ACCENT_SPOTIFY, fg="#06120a")
+        elif self.active_tab == "soundcloud":
+            self.btn_extra.configure(text="БУФЕР")
+            self.btn_search.configure(text="НАЙТИ", bg=ACCENT_SC, fg="#140900")
+        else:
+            self.btn_extra.configure(text="УДАЛИТЬ")
+            self.btn_search.configure(text="ФИЛЬТР", bg=ACCENT_GOLD, fg="#141004")
+
+    def _render_list(self, filter_text: str = "") -> None:
+        self.listbox.delete(0, tk.END)
+        tracks = self.tab_tracks.get(self.active_tab, [])
+        ft = filter_text.strip().lower()
+        tag_map = {
+            "medved": "● MEDVED ",
+            "radio": "● RADIO  ",
+            "spotify": "♫ SPOT   ",
+            "soundcloud": "☁ SC     ",
+        }
+        for t in tracks:
+            line = f" {tag_map.get(t.source, '♪ AUDIO  ')}  {t.display_name()}"
+            if ft and ft not in line.lower():
+                continue
+            is_cur = bool(self.current_track and t.url == self.current_track.url)
+            if is_cur:
+                line = f" ▶ {t.display_name()}"
+            self.listbox.insert(tk.END, line)
+            if is_cur:
+                self.listbox.itemconfig(self.listbox.size() - 1, fg=ACCENT_CYAN)
+
+    # ----------------------------------------------------------- Context ----
+    def _on_list_right_click(self, event) -> None:
+        idx = self.listbox.nearest(event.y)
+        if idx >= 0:
+            self.listbox.selection_clear(0, tk.END)
+            self.listbox.selection_set(idx)
+            self.ctx_menu.tk_popup(event.x_root, event.y_root)
+
+    def _toggle_fav_selected(self) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        tracks = self.tab_tracks.get(self.active_tab, [])
+        if 0 <= sel[0] < len(tracks):
+            t = tracks[sel[0]]
+            favs = self.tab_tracks["favs"]
+            existing = [i for i, x in enumerate(favs) if x.url == t.url]
+            if existing:
+                favs.pop(existing[0])
+                self.now_sub_var.set("Удалено из избранного")
+            else:
+                favs.append(t)
+                self.now_sub_var.set("Добавлено в избранное ★")
+            save_favorites(favs)
+            if self.active_tab == "favs":
+                self._render_list()
+
+    def _copy_selected_name(self) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        tracks = self.tab_tracks.get(self.active_tab, [])
+        if 0 <= sel[0] < len(tracks):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(tracks[sel[0]].display_name())
+            self.now_sub_var.set("Название скопировано в буфер")
+
+    # ----------------------------------------------------------- Actions ----
+    def _refresh_medved_channels_async(self) -> None:
+        def worker():
+            channels = fetch_radiomedved_channels()
+            if not channels:
+                return
+            other = [t for t in BUILTIN_RADIO_STATIONS if t.source != "medved"]
+            merged = channels + other
+            self.root.after(0, lambda: self._set_radio_list(merged))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_radio_list(self, stations: List[Track]) -> None:
+        self.tab_tracks["radio"] = stations
+        if self.active_tab == "radio":
+            self._render_list()
+
+    def on_search(self) -> None:
+        query = self.search_var.get().strip()
+        if self.active_tab == "favs":
+            self._render_list(query)
+            return
+
+        if not query:
+            if self.active_tab == "radio":
+                self._refresh_medved_channels_async()
+            return
+
+        self.now_sub_var.set(f"Поиск: {query}...")
+
+        def worker():
+            try:
+                if self.active_tab == "radio":
+                    found = search_radio_browser(query)
+                    if not found:
+                        self.root.after(0, lambda: self.now_sub_var.set("Станции не найдены."))
+                        return
+                    medved = [t for t in self.tab_tracks["radio"] if t.source == "medved"]
+                    result = medved + found
+                    self.root.after(
+                        0,
+                        lambda: self._apply_search_results(
+                            "radio", result, f"Найдено станций: {len(found)}"
+                        ),
+                    )
+                elif self.active_tab == "soundcloud":
+                    found = search_soundcloud(query)
+                    is_sc_url = "soundcloud.com/" in query
+                    self.root.after(
+                        0,
+                        lambda: self._apply_search_results(
+                            "soundcloud",
+                            found,
+                            f"SoundCloud: {len(found)} треков",
+                            autoplay=is_sc_url,
+                        ),
+                    )
+                elif self.active_tab == "spotify":
+                    label, found = resolve_spotify_input(query)
+                    is_sp_url = "open.spotify.com" in query or "spotify.link/" in query
+                    self.root.after(
+                        0,
+                        lambda: self._apply_search_results(
+                            "spotify",
+                            found,
+                            label or f"Найдено: {len(found)}",
+                            autoplay=is_sp_url,
+                        ),
+                    )
+            except Exception as exc:
+                msg = str(exc)
+                self.root.after(0, lambda: self.now_sub_var.set(f"Ошибка: {msg[:80]}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_search_results(
+        self, tab: str, tracks: List[Track], status: str, autoplay: bool = False
+    ) -> None:
+        self.tab_tracks[tab] = tracks
+        if self.active_tab == tab:
+            self._render_list()
+        self.now_sub_var.set(status)
+        if autoplay and tracks:
+            self.play_track_from_list(list(tracks), 0)
+
+    def on_extra_action(self) -> None:
+        if self.active_tab == "radio":
+            url = simpledialog.askstring(
+                "Добавить радио",
+                "Вставь прямую ссылку на поток (.mp3 / .aac / .m3u8):",
+                parent=self.root,
+            )
+            if not url or not url.strip():
+                return
+            name = simpledialog.askstring(
+                "Название станции",
+                "Как назвать эту станцию?",
+                initialvalue="Custom Radio",
+                parent=self.root,
+            )
+            track = Track(
+                title=(name or "Custom Radio").strip(),
+                artist="Custom Stream",
+                source="radio",
+                url=url.strip(),
+                is_live=True,
+                stream_url=url.strip(),
+            )
+            self.tab_tracks["radio"].insert(0, track)
+            self.tab_tracks["favs"].append(track)
+            save_favorites(self.tab_tracks["favs"])
+            self._render_list()
+            self.play_track_from_list(self.tab_tracks["radio"], 0)
+        elif self.active_tab in ("spotify", "soundcloud"):
+            try:
+                clip = self.root.clipboard_get().strip()
+                if clip:
+                    self.search_var.set(clip)
+                    self.on_search()
+            except tk.TclError:
+                pass
+        elif self.active_tab == "favs":
+            sel = self.listbox.curselection()
+            if not sel:
+                return
+            idx = sel[0]
+            if 0 <= idx < len(self.tab_tracks["favs"]):
+                self.tab_tracks["favs"].pop(idx)
+                save_favorites(self.tab_tracks["favs"])
+                self._render_list()
+
+    # ---------------------------------------------------------- Playback ----
+    def play_selected(self) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        tracks = self.tab_tracks.get(self.active_tab, [])
+        if 0 <= idx < len(tracks):
+            self.play_track_from_list(list(tracks), idx)
+
+    def _get_cached_or_resolve(self, track: Track) -> Tuple[str, str]:
+        if not track.is_live:
+            cached = self._stream_cache.get(track.url)
+            if cached and (time.monotonic() - cached[2]) < 600:
+                return (cached[0], cached[1])
+        stream, ua = resolve_playable_stream(track)
+        if not track.is_live:
+            self._stream_cache[track.url] = (stream, ua, time.monotonic())
+        return (stream, ua)
+
+    def _preresolve_next_async(self, token: int) -> None:
+        """Silently pre-resolve the next track in playlist for instant skipping."""
+        if not self.current_playlist or len(self.current_playlist) < 2:
+            return
+        if self.shuffle_enabled:
+            return
+        nxt_idx = (self.current_index + 1) % len(self.current_playlist)
+        nxt_track = self.current_playlist[nxt_idx]
+        if nxt_track.is_live or nxt_track.url in self._stream_cache:
+            return
+
+        def worker():
+            time.sleep(2.0)
+            if token != self._play_token:
+                return
+            try:
+                stream, ua = resolve_playable_stream(nxt_track)
+                self._stream_cache[nxt_track.url] = (stream, ua, time.monotonic())
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def play_track_from_list(self, playlist: List[Track], index: int) -> None:
+        if not playlist or index < 0 or index >= len(playlist):
+            return
+        self.current_playlist = playlist
+        self.current_index = index
+        track = playlist[index]
+        self.current_track = track
+        self._play_token += 1
+        token = self._play_token
+
+        self._stop_medved_poll()
+        self.now_title_var.set(track.display_name())
+        self.now_sub_var.set("Подключение к потоку...")
+        self.time_var.set("● LIVE" if track.is_live else "0:00")
+        self.time_label.configure(fg=ACCENT_RADIO if track.is_live else FG_DIM)
+        self._set_seekbar_ratio(1.0 if track.is_live else 0.0)
+        self._render_list()
+
+        def worker():
+            try:
+                stream, ua = self._get_cached_or_resolve(track)
+                if token != self._play_token:
+                    return
+                self.engine.play(stream, is_live=track.is_live, user_agent=ua)
+                self.root.after(0, lambda: self._on_stream_started(track, token))
+                self._preresolve_next_async(token)
+            except Exception as exc:
+                if token != self._play_token:
+                    return
+                err = str(exc)
+                self.root.after(
+                    0, lambda: self.now_sub_var.set(f"Не удалось воспроизвести: {err[:70]}")
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_stream_started(self, track: Track, token: int) -> None:
+        if token != self._play_token:
+            return
+        src_labels = {
+            "medved": "LIVE • radiomedved.ru",
+            "radio": "LIVE • Internet Radio",
+            "spotify": "STUDIO • Spotify / YT Music",
+            "soundcloud": "AUDIO • SoundCloud",
+        }
+        sub = src_labels.get(track.source, "Playing")
+        self.now_sub_var.set(sub)
+        self.btn_play.configure(text="⏸")
+        self.rpc.update_async(
+            track.display_name(),
+            sub,
+            is_live=track.is_live,
+            paused=False,
+            cover_url=track.cover_url,
+            duration=self.engine.duration,
+        )
+        if track.source == "medved" and track.channel_id:
+            self._poll_medved_now_playing(track.channel_id, token)
+
+    def _poll_medved_now_playing(self, channel_id: str, token: int) -> None:
+        if token != self._play_token:
+            return
+
+        def worker():
+            res = fetch_radiomedved_now_playing(channel_id)
+            if token == self._play_token and res:
+                info, cover = res
+                self.root.after(0, lambda: self.now_sub_var.set(f"LIVE • {info}"))
+                if self.current_track:
+                    self.current_track.cover_url = cover
+                    self.rpc.update_async(
+                        info,
+                        f"Radio Medved • {self.current_track.title}",
+                        is_live=True,
+                        paused=self.engine.paused,
+                        cover_url=cover,
+                    )
+
+        if not self._window_minimized:
+            threading.Thread(target=worker, daemon=True).start()
+        self._medved_poll_job = self.root.after(
+            18000, lambda: self._poll_medved_now_playing(channel_id, token)
+        )
+
+    def _stop_medved_poll(self) -> None:
+        if self._medved_poll_job is not None:
+            try:
+                self.root.after_cancel(self._medved_poll_job)
+            except Exception:
+                pass
+            self._medved_poll_job = None
+
+    def toggle_play_pause(self) -> None:
+        if not self.current_track or not self.engine.current_url:
+            sel = self.listbox.curselection()
+            tracks = self.tab_tracks.get(self.active_tab, [])
+            if tracks:
+                idx = sel[0] if sel else 0
+                self.play_track_from_list(list(tracks), idx)
+            return
+        self.engine.toggle_pause()
+
+    def stop_playback(self) -> None:
+        self._play_token += 1
+        self._stop_medved_poll()
+        self.engine.stop()
+        self.rpc.clear_async()
+        self.btn_play.configure(text="▶")
+        self.now_sub_var.set("Остановлено")
+        self.time_var.set("")
+        self._set_seekbar_ratio(0.0)
+
+    def play_next(self) -> None:
+        if not self.current_playlist:
+            return
+        if self.shuffle_enabled and len(self.current_playlist) > 1:
+            choices = [i for i in range(len(self.current_playlist)) if i != self.current_index]
+            nxt = random.choice(choices)
+        else:
+            nxt = (self.current_index + 1) % len(self.current_playlist)
+        self.play_track_from_list(self.current_playlist, nxt)
+
+    def play_prev(self) -> None:
+        if not self.current_playlist:
+            return
+        prv = (self.current_index - 1) % len(self.current_playlist)
+        self.play_track_from_list(self.current_playlist, prv)
+
+    def toggle_shuffle(self) -> None:
+        self.shuffle_enabled = not self.shuffle_enabled
+        self.btn_shuffle.configure(fg=ACCENT_CYAN if self.shuffle_enabled else FG_MUTED)
+        self._persist_config()
+
+    def toggle_repeat(self) -> None:
+        self.repeat_mode = "one" if self.repeat_mode == "all" else "all"
+        self.btn_repeat.configure(
+            text="🔂" if self.repeat_mode == "one" else "🔁",
+            fg=ACCENT_CYAN if self.repeat_mode == "one" else FG_MUTED,
+        )
+        self._persist_config()
+
+    def cycle_eq(self) -> None:
+        order = ["FLAT", "BASS", "GAMING", "NIGHT"]
+        nxt = order[(order.index(self.eq_mode) + 1) % len(order)] if self.eq_mode in order else "FLAT"
+        self.eq_mode = nxt
+        self.engine.set_eq(nxt)
+        self.btn_eq.configure(
+            text=f"EQ: {nxt}",
+            fg=ACCENT_PURPLE if nxt != "FLAT" else FG_DIM,
+        )
+        eq_desc = {
+            "FLAT": "EQ: FLAT (чистый студийный звук)",
+            "BASS": "EQ: BASS (+5 dB бас для фонка и радио)",
+            "GAMING": "EQ: GAMING (чистые шаги в игре + лёгкий фон)",
+            "NIGHT": "EQ: NIGHT (мягкая компрессия для ночи)",
+        }
+        self.now_sub_var.set(eq_desc[nxt])
+        self._persist_config()
+
+    def cycle_sleep_timer(self) -> None:
+        if self._sleep_job is not None:
+            try:
+                self.root.after_cancel(self._sleep_job)
+            except Exception:
+                pass
+            self._sleep_job = None
+        cycle = {0: 15, 15: 30, 30: 60, 60: 0}
+        self.sleep_minutes = cycle.get(self.sleep_minutes, 0)
+        if self.sleep_minutes > 0:
+            self.btn_sleep.configure(text=f"⏱ {self.sleep_minutes}m", fg=ACCENT_GOLD)
+            self._sleep_job = self.root.after(
+                self.sleep_minutes * 60 * 1000, self._on_sleep_timer_fire
+            )
+            self.now_sub_var.set(f"Таймер сна: выключится через {self.sleep_minutes} мин")
+        else:
+            self.btn_sleep.configure(text="⏱ OFF", fg=FG_DIM)
+            self.now_sub_var.set("Таймер сна отключён")
+
+    def _on_sleep_timer_fire(self) -> None:
+        self._sleep_job = None
+        self.sleep_minutes = 0
+        self.btn_sleep.configure(text="⏱ OFF", fg=FG_DIM)
+        self.stop_playback()
+        self.now_sub_var.set("Остановлено по таймеру сна")
+
+    # ---------------------------------------------------- Seek & Progress ---
+    def _set_seekbar_ratio(self, ratio: float) -> None:
+        w = max(1, self.seek_canvas.winfo_width())
+        fill_w = int(w * max(0.0, min(1.0, ratio)))
+        color = ACCENT_RADIO if (self.current_track and self.current_track.is_live) else ACCENT_CYAN
+        self.seek_canvas.coords(self.seek_fill, 0, 0, fill_w, 5)
+        self.seek_canvas.itemconfig(self.seek_fill, fill=color)
+
+    def _on_seek_click(self, event) -> None:
+        if not self.current_track or self.current_track.is_live or self.engine.duration <= 0:
+            return
+        w = max(1, self.seek_canvas.winfo_width())
+        ratio = max(0.0, min(1.0, event.x / w))
+        target_sec = ratio * self.engine.duration
+        self.engine.seek_absolute(target_sec)
+        self._set_seekbar_ratio(ratio)
+        self.time_var.set(f"{fmt_time(target_sec)} / {fmt_time(self.engine.duration)}")
+
+    def _schedule_progress_update(self) -> None:
+        if (
+            not self._window_minimized
+            and self.engine.playing
+            and not self.engine.paused
+            and not self.engine.is_live
+            and self.engine.duration > 0
+        ):
+            pos = self.engine.get_position()
+            dur = self.engine.duration
+            self._set_seekbar_ratio(pos / dur)
+            self.time_var.set(f"{fmt_time(pos)} / {fmt_time(dur)}")
+        self._progress_job = self.root.after(1000, self._schedule_progress_update)
+
+    # -------------------------------------------------- RAM & Sleep Mode ----
+    def _on_minimize(self, event) -> None:
+        if event.widget is self.root and self.root.state() == "iconic":
+            self._window_minimized = True
+            self.engine.trim_all_ram()
+
+    def _on_restore(self, event) -> None:
+        if event.widget is self.root and self.root.state() == "normal":
+            self._window_minimized = False
+            self._update_ram_badge()
+
+    def _trim_ram_quietly(self) -> None:
+        self.engine.trim_all_ram()
+        self._update_ram_badge()
+
+    def _trim_ram_manual(self) -> None:
+        self.engine.trim_all_ram()
+        self._update_ram_badge()
+        self.now_sub_var.set("ОЗУ очищено (UI + mpv Working Set trimmed)")
+
+    def _schedule_ram_update(self) -> None:
+        if not self._window_minimized:
+            self._update_ram_badge()
+        self._ram_job = self.root.after(10000, self._schedule_ram_update)
+
+    def _update_ram_badge(self) -> None:
+        mb = self.engine.get_total_ram_mb()
+        if mb > 0:
+            self.ram_var.set(f"  •  {mb:.0f} MB  |  0% GPU")
+
+    def _prompt_discord_client_id(self) -> None:
+        cur = str(self.config.get("discord_client_id", ""))
+        new_id = simpledialog.askstring(
+            "Свой Discord App ID",
+            "Вставь Application ID из discord.com/developers/applications\n"
+            "(оставь пустым для стандартного):",
+            initialvalue=cur,
+            parent=self.root,
+        )
+        if new_id is None:
+            return
+        new_id = new_id.strip()
+        self.config["discord_client_id"] = new_id
+        self._persist_config()
+
+        def worker():
+            ok = self.rpc.set_client_id(new_id)
+            if ok and self.current_track and self.engine.playing:
+                self.rpc.update_async(
+                    self.current_track.display_name(),
+                    self.now_sub_var.get(),
+                    is_live=self.current_track.is_live,
+                    paused=self.engine.paused,
+                    cover_url=self.current_track.cover_url,
+                    duration=self.engine.duration,
+                )
+            self.root.after(
+                0,
+                lambda: self.now_sub_var.set(
+                    "Discord App ID обновлён!" if new_id else "Возвращён стандартный App ID"
+                ),
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def toggle_discord_rpc(self) -> None:
+        self.rpc_enabled = not self.rpc_enabled
+        self.btn_rpc.configure(
+            text="RPC: ON" if self.rpc_enabled else "RPC: OFF",
+            fg=ACCENT_DISCORD if self.rpc_enabled else FG_MUTED,
+        )
+        self._persist_config()
+
+        def worker():
+            if not self.rpc_enabled:
+                self.rpc.set_enabled(False)
+                self.root.after(0, lambda: self.now_sub_var.set("Discord RPC выключен (0% ресурсов)"))
+            else:
+                ok = self.rpc.set_enabled(True)
+                if ok:
+                    self.root.after(0, lambda: self.now_sub_var.set("Discord RPC подключён"))
+                    if self.current_track and self.engine.playing:
+                        self.rpc.update_async(
+                            self.current_track.display_name(),
+                            self.now_sub_var.get(),
+                            is_live=self.current_track.is_live,
+                            paused=self.engine.paused,
+                        )
+                    else:
+                        self.rpc.update_async(
+                            "Radio APP Light 67",
+                            "Zero-FPS • Выбирает трек...",
+                            is_live=False,
+                            paused=False,
+                        )
+                else:
+                    self.root.after(0, lambda: self.now_sub_var.set("Discord RPC: включён (ждёт запуска Discord)"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _persist_config(self) -> None:
+        self.config["volume"] = int(self.vol_var.get())
+        self.config["shuffle"] = self.shuffle_enabled
+        self.config["repeat"] = self.repeat_mode
+        self.config["eq"] = self.eq_mode
+        self.config["discord_rpc"] = self.rpc_enabled
+        save_config(self.config)
+
+    def toggle_favorite_current(self) -> None:
+        if not self.current_track:
+            return
+        favs = self.tab_tracks["favs"]
+        existing = [i for i, t in enumerate(favs) if t.url == self.current_track.url]
+        if existing:
+            favs.pop(existing[0])
+            self.now_sub_var.set("Удалено из избранного")
+        else:
+            favs.append(self.current_track)
+            self.now_sub_var.set("Добавлено в избранное ★")
+        save_favorites(favs)
+        if self.active_tab == "favs":
+            self._render_list()
+
+    def _on_volume_slide(self, value: str) -> None:
+        vol = int(float(value))
+        self.vol_label.configure(text=f"{vol}%")
+        self.engine.set_volume(vol)
+
+    def change_volume(self, delta: int) -> None:
+        new_vol = max(0, min(120, self.vol_var.get() + delta))
+        self.vol_var.set(new_vol)
+        self.vol_label.configure(text=f"{new_vol}%")
+        self.engine.set_volume(new_vol)
+
+    def toggle_mute(self) -> None:
+        self.engine.toggle_mute()
+
+    # ------------------------------------------------------ Engine Events ---
+    def _on_engine_track_end(self) -> None:
+        if self.repeat_mode == "one" and self.current_playlist and self.current_index >= 0:
+            self.root.after(
+                0, lambda: self.play_track_from_list(self.current_playlist, self.current_index)
+            )
+        else:
+            self.root.after(0, self.play_next)
+
+    def _on_engine_metadata(self, title: str) -> None:
+        if self.current_track and self.current_track.source == "radio":
+            self.root.after(0, lambda: self.now_sub_var.set(f"LIVE • {title}"))
+
+    def _on_engine_state(self, state: dict) -> None:
+        def update():
+            paused = state.get("paused", False)
+            playing = state.get("playing", False)
+            muted = state.get("muted", False)
+            self.btn_play.configure(text="▶" if (paused or not playing) else "⏸")
+            self.btn_mute.configure(text="🔇" if muted else "🔊")
+
+        self.root.after(0, update)
+
+    # ------------------------------------------------------- Game Bar Mode --
+    def toggle_compact_mode(self) -> None:
+        self.compact_mode = not self.compact_mode
+        if self.compact_mode:
+            self.normal_geometry = self.root.geometry()
+            self.body_frame.pack_forget()
+            self.root.minsize(520, 142)
+            self.root.geometry("560x146")
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-alpha", 0.90)
+            self.btn_compact.configure(text="EXPAND")
+            self._trim_ram_quietly()
+        else:
+            self.root.attributes("-topmost", False)
+            self.root.attributes("-alpha", 1.0)
+            self.root.minsize(600, 440)
+            self.body_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(10, 6))
+            self.root.geometry(self.normal_geometry)
+            self.btn_compact.configure(text="GAME BAR")
+
+    def on_close(self) -> None:
+        self._stop_medved_poll()
+        self._persist_config()
+        for job in (self._sleep_job, self._ram_job, self._progress_job):
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+        try:
+            self.rpc.disconnect()
+        except Exception:
+            pass
+        try:
+            self.hotkeys.stop()
+        except Exception:
+            pass
+        self.engine.shutdown()
+        self.root.destroy()
+
+
+def main() -> None:
+    set_below_normal_priority()
+    enable_win11_efficiency_mode()
+    root = tk.Tk()
+    Light67App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
