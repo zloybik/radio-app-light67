@@ -47,15 +47,15 @@ CONFIG_FILE = os.path.join(_app_dir(), "config.json")
 
 NOISE_WORDS = (
     "slowed", "sped up", "speed up", "nightcore", "8d", "reverb",
-    "акапелла", "acapella", "концерт", "live", "cover", "кавер",
-    "karaoke", "караоке", "instrumental", "минус", "remix", "ремикс",
+    "acapella", "live", "concert", "cover",
+    "karaoke", "instrumental", "remix",
 )
 
 
 def _score_match(query: str, title: str, artist: str) -> float:
     """Rank studio originals highest and demote slowed/8D/live unless requested."""
     q_low = query.lower()
-    q_tokens = [w for w in re.findall(r"[a-zа-яё0-9]+", q_low) if len(w) > 1]
+    q_tokens = [w for w in re.findall(r"\w+", q_low) if len(w) > 1]
     hay = f"{artist} {title}".lower()
     if not q_tokens:
         return 0.0
@@ -419,7 +419,7 @@ def resolve_spotify_input(query: str) -> Tuple[str, List[Track]]:
             r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.DOTALL
         )
         if not nm:
-            raise ValueError("Не удалось прочитать метаданные Spotify. Проверь ссылку.")
+            raise ValueError("Failed to read Spotify metadata. Check the link.")
 
         data = json.loads(nm.group(1))
         ent = data["props"]["pageProps"]["state"]["data"]["entity"]
@@ -485,7 +485,7 @@ def resolve_spotify_input(query: str) -> Tuple[str, List[Track]]:
             pass
 
     if combined:
-        return (f"Оригиналы: {query} ({len(combined)})", combined)
+        return (f"Originals: {query} ({len(combined)})", combined)
 
     # Fallback to yt-dlp search if YTM API is unavailable
     ydl_opts = {
@@ -514,7 +514,7 @@ def resolve_spotify_input(query: str) -> Tuple[str, List[Track]]:
                     is_live=False,
                 )
             )
-    return (f"Поиск: {query}", tracks)
+    return (f"Search: {query}", tracks)
 
 
 def resolve_playable_stream(track: Track) -> Tuple[str, str]:
@@ -562,7 +562,7 @@ def resolve_playable_stream(track: Track) -> Tuple[str, str]:
                     return (stream, ua)
             except Exception as exc:
                 last_err = exc
-    raise RuntimeError(f"Не удалось получить аудиопоток: {last_err or 'не найдено'}")
+    raise RuntimeError(f"Failed to resolve audio stream: {last_err or 'not found'}")
 
 
 def load_favorites() -> List[Track]:

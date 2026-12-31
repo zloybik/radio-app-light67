@@ -345,7 +345,7 @@ class Light67App:
 
         self.btn_search = tk.Button(
             self.search_frame,
-            text="НАЙТИ",
+            text="SEARCH",
             command=self.on_search,
             bg=ACCENT_CYAN,
             fg="#071017",
@@ -420,9 +420,9 @@ class Light67App:
             activebackground=BG_BTN_HOVER, activeforeground=ACCENT_CYAN,
             relief=tk.FLAT, font=FONT_SMALL,
         )
-        self.ctx_menu.add_command(label="▶  Воспроизвести", command=self.play_selected)
-        self.ctx_menu.add_command(label="★  В избранное / убрать", command=self._toggle_fav_selected)
-        self.ctx_menu.add_command(label="📋 Копировать название", command=self._copy_selected_name)
+        self.ctx_menu.add_command(label="▶  Play", command=self.play_selected)
+        self.ctx_menu.add_command(label="★  Toggle Favorite", command=self._toggle_fav_selected)
+        self.ctx_menu.add_command(label="📋 Copy Title", command=self._copy_selected_name)
 
         # Bottom Player Card (always visible, even in Game Bar mode)
         self.player_frame = tk.Frame(
@@ -435,7 +435,7 @@ class Light67App:
         top_info = tk.Frame(self.player_frame, bg=BG_CARD)
         top_info.pack(fill=tk.X)
 
-        self.now_title_var = tk.StringVar(value="Готов к работе — выбери станцию или трек")
+        self.now_title_var = tk.StringVar(value="Ready — pick a station or track")
         tk.Label(
             top_info,
             textvariable=self.now_title_var,
@@ -608,10 +608,10 @@ class Light67App:
             "favs": ACCENT_GOLD,
         }
         hints = {
-            "radio": "Радио Медведь (radiomedved.ru) + пресеты. Введи название для поиска по 30,000+ станций.",
-            "spotify": "Вставь ссылку Spotify (трек/плейлист/альбом) ИЛИ введи название — ищет студийные оригиналы + SoundCloud.",
-            "soundcloud": "Прямой поиск по SoundCloud ИЛИ ссылка на трек/плейлист soundcloud.com.",
-            "favs": "Избранные станции и треки. ПКМ по треку или ★ в плеере — добавить/удалить.",
+            "radio": "Radio Medved (radiomedved.ru) + presets. Type a name to search 30,000+ stations.",
+            "spotify": "Paste a Spotify link (track/playlist/album) OR type a song — matches studio originals + SoundCloud.",
+            "soundcloud": "Search SoundCloud directly OR paste a soundcloud.com track/playlist link.",
+            "favs": "Saved favorite stations and tracks. Right-click a track or press ★ to add/remove.",
         }
         for key, btn in self.tab_buttons.items():
             if key == self.active_tab:
@@ -624,16 +624,16 @@ class Light67App:
         self.hint_var.set(hints[self.active_tab])
         if self.active_tab == "radio":
             self.btn_extra.configure(text="+ URL")
-            self.btn_search.configure(text="НАЙТИ", bg=ACCENT_RADIO, fg=FG_TEXT)
+            self.btn_search.configure(text="SEARCH", bg=ACCENT_RADIO, fg=FG_TEXT)
         elif self.active_tab == "spotify":
-            self.btn_extra.configure(text="БУФЕР")
-            self.btn_search.configure(text="ЗАГРУЗИТЬ", bg=ACCENT_SPOTIFY, fg="#06120a")
+            self.btn_extra.configure(text="PASTE")
+            self.btn_search.configure(text="LOAD", bg=ACCENT_SPOTIFY, fg="#06120a")
         elif self.active_tab == "soundcloud":
-            self.btn_extra.configure(text="БУФЕР")
-            self.btn_search.configure(text="НАЙТИ", bg=ACCENT_SC, fg="#140900")
+            self.btn_extra.configure(text="PASTE")
+            self.btn_search.configure(text="SEARCH", bg=ACCENT_SC, fg="#140900")
         else:
-            self.btn_extra.configure(text="УДАЛИТЬ")
-            self.btn_search.configure(text="ФИЛЬТР", bg=ACCENT_GOLD, fg="#141004")
+            self.btn_extra.configure(text="REMOVE")
+            self.btn_search.configure(text="FILTER", bg=ACCENT_GOLD, fg="#141004")
 
     def _render_list(self, filter_text: str = "") -> None:
         self.listbox.delete(0, tk.END)
@@ -675,10 +675,10 @@ class Light67App:
             existing = [i for i, x in enumerate(favs) if x.url == t.url]
             if existing:
                 favs.pop(existing[0])
-                self.now_sub_var.set("Удалено из избранного")
+                self.now_sub_var.set("Removed from favorites")
             else:
                 favs.append(t)
-                self.now_sub_var.set("Добавлено в избранное ★")
+                self.now_sub_var.set("Added to favorites ★")
             save_favorites(favs)
             if self.active_tab == "favs":
                 self._render_list()
@@ -691,7 +691,7 @@ class Light67App:
         if 0 <= sel[0] < len(tracks):
             self.root.clipboard_clear()
             self.root.clipboard_append(tracks[sel[0]].display_name())
-            self.now_sub_var.set("Название скопировано в буфер")
+            self.now_sub_var.set("Title copied to clipboard")
 
     # ----------------------------------------------------------- Actions ----
     def _refresh_medved_channels_async(self) -> None:
@@ -721,21 +721,21 @@ class Light67App:
                 self._refresh_medved_channels_async()
             return
 
-        self.now_sub_var.set(f"Поиск: {query}...")
+        self.now_sub_var.set(f"Searching: {query}...")
 
         def worker():
             try:
                 if self.active_tab == "radio":
                     found = search_radio_browser(query)
                     if not found:
-                        self.root.after(0, lambda: self.now_sub_var.set("Станции не найдены."))
+                        self.root.after(0, lambda: self.now_sub_var.set("No stations found."))
                         return
                     medved = [t for t in self.tab_tracks["radio"] if t.source == "medved"]
                     result = medved + found
                     self.root.after(
                         0,
                         lambda: self._apply_search_results(
-                            "radio", result, f"Найдено станций: {len(found)}"
+                            "radio", result, f"Found {len(found)} stations"
                         ),
                     )
                 elif self.active_tab == "soundcloud":
@@ -746,7 +746,7 @@ class Light67App:
                         lambda: self._apply_search_results(
                             "soundcloud",
                             found,
-                            f"SoundCloud: {len(found)} треков",
+                            f"SoundCloud: {len(found)} tracks",
                             autoplay=is_sc_url,
                         ),
                     )
@@ -758,13 +758,13 @@ class Light67App:
                         lambda: self._apply_search_results(
                             "spotify",
                             found,
-                            label or f"Найдено: {len(found)}",
+                            label or f"Found: {len(found)}",
                             autoplay=is_sp_url,
                         ),
                     )
             except Exception as exc:
                 msg = str(exc)
-                self.root.after(0, lambda: self.now_sub_var.set(f"Ошибка: {msg[:80]}"))
+                self.root.after(0, lambda: self.now_sub_var.set(f"Error: {msg[:80]}"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -781,15 +781,15 @@ class Light67App:
     def on_extra_action(self) -> None:
         if self.active_tab == "radio":
             url = simpledialog.askstring(
-                "Добавить радио",
-                "Вставь прямую ссылку на поток (.mp3 / .aac / .m3u8):",
+                "Add Custom Radio",
+                "Paste a direct stream URL (.mp3 / .aac / .m3u8):",
                 parent=self.root,
             )
             if not url or not url.strip():
                 return
             name = simpledialog.askstring(
-                "Название станции",
-                "Как назвать эту станцию?",
+                "Station Name",
+                "Enter a name for this station:",
                 initialvalue="Custom Radio",
                 parent=self.root,
             )
@@ -879,7 +879,7 @@ class Light67App:
 
         self._stop_medved_poll()
         self.now_title_var.set(track.display_name())
-        self.now_sub_var.set("Подключение к потоку...")
+        self.now_sub_var.set("Connecting to stream...")
         self.time_var.set("● LIVE" if track.is_live else "0:00")
         self.time_label.configure(fg=ACCENT_RADIO if track.is_live else FG_DIM)
         self._set_seekbar_ratio(1.0 if track.is_live else 0.0)
@@ -898,7 +898,7 @@ class Light67App:
                     return
                 err = str(exc)
                 self.root.after(
-                    0, lambda: self.now_sub_var.set(f"Не удалось воспроизвести: {err[:70]}")
+                    0, lambda: self.now_sub_var.set(f"Playback failed: {err[:70]}")
                 )
 
         threading.Thread(target=worker, daemon=True).start()
@@ -975,7 +975,7 @@ class Light67App:
         self.engine.stop()
         self.rpc.clear_async()
         self.btn_play.configure(text="▶")
-        self.now_sub_var.set("Остановлено")
+        self.now_sub_var.set("Stopped")
         self.time_var.set("")
         self._set_seekbar_ratio(0.0)
 
@@ -1018,10 +1018,10 @@ class Light67App:
             fg=ACCENT_PURPLE if nxt != "FLAT" else FG_DIM,
         )
         eq_desc = {
-            "FLAT": "EQ: FLAT (чистый студийный звук)",
-            "BASS": "EQ: BASS (+5 dB бас для фонка и радио)",
-            "GAMING": "EQ: GAMING (чистые шаги в игре + лёгкий фон)",
-            "NIGHT": "EQ: NIGHT (мягкая компрессия для ночи)",
+            "FLAT": "EQ: FLAT (clean studio sound)",
+            "BASS": "EQ: BASS (+5 dB bass boost)",
+            "GAMING": "EQ: GAMING (clear in-game footsteps + light music)",
+            "NIGHT": "EQ: NIGHT (gentle dynamic compression)",
         }
         self.now_sub_var.set(eq_desc[nxt])
         self._persist_config()
@@ -1040,17 +1040,17 @@ class Light67App:
             self._sleep_job = self.root.after(
                 self.sleep_minutes * 60 * 1000, self._on_sleep_timer_fire
             )
-            self.now_sub_var.set(f"Таймер сна: выключится через {self.sleep_minutes} мин")
+            self.now_sub_var.set(f"Sleep timer: stops in {self.sleep_minutes} min")
         else:
             self.btn_sleep.configure(text="⏱ OFF", fg=FG_DIM)
-            self.now_sub_var.set("Таймер сна отключён")
+            self.now_sub_var.set("Sleep timer disabled")
 
     def _on_sleep_timer_fire(self) -> None:
         self._sleep_job = None
         self.sleep_minutes = 0
         self.btn_sleep.configure(text="⏱ OFF", fg=FG_DIM)
         self.stop_playback()
-        self.now_sub_var.set("Остановлено по таймеру сна")
+        self.now_sub_var.set("Stopped by sleep timer")
 
     # ---------------------------------------------------- Seek & Progress ---
     def _set_seekbar_ratio(self, ratio: float) -> None:
@@ -1102,7 +1102,7 @@ class Light67App:
     def _trim_ram_manual(self) -> None:
         self.engine.trim_all_ram()
         self._update_ram_badge()
-        self.now_sub_var.set("ОЗУ очищено (UI + mpv Working Set trimmed)")
+        self.now_sub_var.set("RAM trimmed (UI + mpv Working Set)")
 
     def _schedule_ram_update(self) -> None:
         if not self._window_minimized:
@@ -1117,9 +1117,9 @@ class Light67App:
     def _prompt_discord_client_id(self) -> None:
         cur = str(self.config.get("discord_client_id", ""))
         new_id = simpledialog.askstring(
-            "Свой Discord App ID",
-            "Вставь Application ID из discord.com/developers/applications\n"
-            "(оставь пустым для стандартного):",
+            "Custom Discord App ID",
+            "Paste Application ID from discord.com/developers/applications\n"
+            "(leave blank to use default):",
             initialvalue=cur,
             parent=self.root,
         )
@@ -1143,7 +1143,7 @@ class Light67App:
             self.root.after(
                 0,
                 lambda: self.now_sub_var.set(
-                    "Discord App ID обновлён!" if new_id else "Возвращён стандартный App ID"
+                    "Discord App ID updated!" if new_id else "Reset to default App ID"
                 ),
             )
 
@@ -1160,11 +1160,11 @@ class Light67App:
         def worker():
             if not self.rpc_enabled:
                 self.rpc.set_enabled(False)
-                self.root.after(0, lambda: self.now_sub_var.set("Discord RPC выключен (0% ресурсов)"))
+                self.root.after(0, lambda: self.now_sub_var.set("Discord RPC disabled (0% overhead)"))
             else:
                 ok = self.rpc.set_enabled(True)
                 if ok:
-                    self.root.after(0, lambda: self.now_sub_var.set("Discord RPC подключён"))
+                    self.root.after(0, lambda: self.now_sub_var.set("Discord RPC connected"))
                     if self.current_track and self.engine.playing:
                         self.rpc.update_async(
                             self.current_track.display_name(),
@@ -1175,12 +1175,12 @@ class Light67App:
                     else:
                         self.rpc.update_async(
                             "Radio APP Light 67",
-                            "Zero-FPS • Выбирает трек...",
+                            "Zero-FPS • Picking a track...",
                             is_live=False,
                             paused=False,
                         )
                 else:
-                    self.root.after(0, lambda: self.now_sub_var.set("Discord RPC: включён (ждёт запуска Discord)"))
+                    self.root.after(0, lambda: self.now_sub_var.set("Discord RPC enabled (waiting for Discord)"))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1199,10 +1199,10 @@ class Light67App:
         existing = [i for i, t in enumerate(favs) if t.url == self.current_track.url]
         if existing:
             favs.pop(existing[0])
-            self.now_sub_var.set("Удалено из избранного")
+            self.now_sub_var.set("Removed from favorites")
         else:
             favs.append(self.current_track)
-            self.now_sub_var.set("Добавлено в избранное ★")
+            self.now_sub_var.set("Added to favorites ★")
         save_favorites(favs)
         if self.active_tab == "favs":
             self._render_list()

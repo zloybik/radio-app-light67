@@ -1,42 +1,42 @@
 # Radio APP Light 67
 
-Ультралёгкий музыкальный и радиоплеер для Windows, который **не крадёт FPS**.  
-**0% GPU**, **~5–15 МБ RAM** (UI + `mpv` после Working Set trim), без Electron/Chromium.
+Ultra-lightweight **Zero-FPS** Windows music & internet radio player.  
+**0% GPU**, **~5–15 MB total RAM** (UI + `mpv` after Working Set trim), zero Electron / Chromium bloat.
 
-## Возможности
-- **Radio Medved (`radiomedved.ru`)**: живые каналы **Medved 320k** и **Zoomer Radio 320k** с автообновлением текущего трека и обложки, + пресеты (Record, Phonk, Lo-Fi, Trap, Nightride FM) + поиск по 30 000+ станций + добавление своих URL.
-- **Spotify**: вставка ссылок на треки, плейлисты и альбомы (без клиента Spotify и без логина) + поиск студийных оригиналов с автоматическим фоллбэком на SoundCloud.
-- **SoundCloud**: прямой поиск и воспроизведение треков/плейлистов.
-- **Discord Rich Presence** (выключен по умолчанию): кнопка `RPC: OFF / ON` в шапке, реальные обложки треков и прогресс-бар, ПКМ по кнопке `RPC` для смены Application ID.
-- **Эквалайзер (`EQ`)**: `FLAT`, `BASS`, `GAMING` (чистые шаги в шутерах поверх музыки), `NIGHT`.
-- **GAME BAR**: полупрозрачная мини-панель поверх окон + **Zero-Render Sleep** при сворачивании.
-- **Оптимизации под игры**:
-  - `BELOW_NORMAL_PRIORITY_CLASS` + Windows 11 Efficiency Mode (EcoQoS) для UI.
-  - Привязка `mpv` к последним ядрам CPU (`SetProcessAffinityMask`) — не трогает Core 0/1.
-  - Однопоточный аудиодекодер (`--ad-lavc-threads=1`), `--vo=null` (0% GPU), авто-реконнект радио.
-  - Ленивая загрузка `yt-dlp` (холодный старт ~190 мс) + префетч следующего трека.
+## Features
+- **Internet Radio & Radio Medved**: built-in Radio Medved (`radiomedved.ru` — Medved 320k & Zoomer Radio 320k with live now-playing & cover art), curated presets (Record, Phonk, Lo-Fi, Trap, Nightride FM), search across 30,000+ Radio Browser stations, and custom stream URLs.
+- **Spotify**: paste any Spotify track, playlist, or album link (no Spotify client or login required) or search by text — automatically matches official studio releases with SoundCloud fallback.
+- **SoundCloud**: direct search and playback for tracks and playlists.
+- **Discord Rich Presence** (off by default): toggleable `RPC: OFF / ON` pill in the header with real album cover art and track progress bar. Right-click `RPC` to set a custom Discord Application ID.
+- **Built-in Equalizer (`EQ`)**: `FLAT`, `BASS` (+5 dB), `GAMING` (keeps in-game footsteps clear over music), `NIGHT` (gentle compression).
+- **GAME BAR Mode**: compact translucent always-on-top mini bar + **Zero-Render Sleep** when minimized.
+- **Gaming-First Optimizations**:
+  - `BELOW_NORMAL_PRIORITY_CLASS` + Windows 11 Efficiency Mode (EcoQoS) for UI.
+  - CPU core affinity pinning for `mpv` (`SetProcessAffinityMask`) to stay off Core 0/1.
+  - Single-threaded audio decoding (`--ad-lavc-threads=1`), `--vo=null` (0% GPU), live radio auto-reconnect.
+  - Lazy-loaded `yt-dlp` (~190 ms cold start) + background next-track pre-resolve cache.
 
-## Глобальные хоткеи (работают в игре, 0% CPU)
-| Комбинация | Действие |
+## Global Hotkeys (Work In-Game, 0% Idle CPU)
+| Shortcut | Action |
 | --- | --- |
 | `Ctrl + Alt + Space` | Play / Pause |
-| `Ctrl + Alt + →` / `←` | Следующий / предыдущий трек |
-| `Ctrl + Alt + ↑` / `↓` | Громкость ±5% |
-| `Ctrl + Alt + M` | Mute |
+| `Ctrl + Alt + Right` / `Left` | Next / Previous track or station |
+| `Ctrl + Alt + Up` / `Down` | Volume ±5% |
+| `Ctrl + Alt + M` | Mute / Unmute |
 
-## Требования
+## Requirements
 - Windows 10 / 11
-- [mpv](https://mpv.io/) (`winget install shinchiro.mpv` или положить `mpv.exe` рядом с `.exe`)
+- [mpv](https://mpv.io/) (`winget install shinchiro.mpv` or place `mpv.exe` next to the `.exe`)
 
-## Запуск из исходников
+## Run from Source
 ```powershell
 pip install -r requirements.txt
 .\START_LIGHT67.bat
 ```
 
-## Сборка standalone `.exe`
+## Build Standalone `.exe`
 ```powershell
 pip install pyinstaller
 .\build_exe.bat
 ```
-Готовый файл появится в `dist\RadioAppLight67.exe`.
+The standalone executable will be generated at `dist\RadioAppLight67.exe`.

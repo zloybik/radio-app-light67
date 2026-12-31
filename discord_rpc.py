@@ -126,7 +126,7 @@ class DiscordRPC:
             activity: dict = {
                 "type": 2,  # Listening
                 "details": (details or "Radio APP Light 67")[:128],
-                "state": ("⏸ Пауза • " + state if paused else state)[:128],
+                "state": ("⏸ Paused • " + state if paused else state)[:128],
             }
             if cover_url and cover_url.startswith("http"):
                 activity["assets"] = {

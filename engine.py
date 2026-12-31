@@ -253,7 +253,7 @@ class MpvEngine:
         mpv_path = find_mpv()
         if not mpv_path:
             raise FileNotFoundError(
-                "mpv.exe не найден. Установи его командой: winget install shinchiro.mpv"
+                "mpv.exe not found. Install it with: winget install shinchiro.mpv"
             )
 
         creation_flags = 0
@@ -317,7 +317,7 @@ class MpvEngine:
 
         if self._read_pipe is None:
             self.shutdown()
-            raise RuntimeError("Не удалось подключиться к аудио-движку mpv.")
+            raise RuntimeError("Failed to connect to mpv audio engine.")
 
         for obs_id, prop in [
             (1, "pause"),
