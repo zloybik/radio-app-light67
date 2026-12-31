@@ -19,7 +19,7 @@ from typing import Callable, Optional, Tuple
 
 import requests
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 GITHUB_REPO = "zloybik/radio-app-light67"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -172,6 +172,10 @@ for ($tries = 0; $tries -lt 25; $tries++) {{
 }}
 
 if ($swapped -and (Test-Path -LiteralPath $dst)) {{
+    # Clear inherited PyInstaller env vars so the new onefile .exe unpacks cleanly
+    foreach ($var in @('_MEIPASS', '_MEIPASS2', '_PYI_ARCHIVE_FILE', '_PYI_APPLICATION_HOME_DIR', '_PYI_PARENT_PROCESS_LEVEL', '_PYI_SPLASH_IPC', 'TCL_LIBRARY', 'TK_LIBRARY')) {{
+        Remove-Item -Path "Env:$var" -ErrorAction SilentlyContinue
+    }}
     Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)
 }}
 Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
@@ -179,6 +183,11 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     with open(ps1_path, "w", encoding="utf-8-sig") as f:
         f.write(script)
 
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if not k.upper().startswith(("_MEI", "_PYI_"))
+        and k.upper() not in ("TCL_LIBRARY", "TK_LIBRARY")
+    }
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     subprocess.Popen(
         [
@@ -191,6 +200,7 @@ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
             "-File",
             ps1_path,
         ],
+        env=clean_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
