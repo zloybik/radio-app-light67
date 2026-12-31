@@ -13,4 +13,6 @@ dist/
 config.json
 favorites.json
 playlists.json
+.browser_profile/
+browser_profile/
 *.log

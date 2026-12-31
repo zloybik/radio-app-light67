@@ -7,8 +7,10 @@ minimized. Native Windows 11 dark titlebar, clickable seekbar, EQ presets
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -25,6 +27,24 @@ from engine import (
     tune_python_gc,
 )
 from hotkeys import GlobalHotkeys
+from browser_auth import (
+    BrowserAuthCancelledError,
+    BrowserAuthError,
+    BrowserAuthTimeoutError,
+    BrowserNotFoundError,
+    BrowserProfileLockedError,
+    acquire_graphql_session_via_browser,
+)
+from graphql_client import (
+    GraphQLAuthError,
+    GraphQLCancelledError,
+    GraphQLClientError,
+    GraphQLHTTPError,
+    GraphQLRateLimitError,
+    GraphQLResponseError,
+    import_from_bearer_token,
+    parse_tracks_response,
+)
 from playlists import LIKED_NAME, PlaylistManager, import_from_file, import_from_url
 from spotify_sync import REDIRECT_URI as SPOTIFY_REDIRECT_URI, sync_spotify_account
 from updater import (
@@ -49,6 +69,12 @@ from providers import (
 )
 
 # Obsidian Gamer Palette
+DEFAULT_GRAPHQL_LOGIN_URL = "https://open.spotify.com/collection/tracks"
+DEFAULT_GRAPHQL_ENDPOINT = "https://api-partner.spotify.com/pathfinder/v2/query"
+DEFAULT_GRAPHQL_OPERATION = "fetchLibraryTracks"
+# Auto-captured during browser login (or overridden in config.json / Advanced Mode)
+DEFAULT_GRAPHQL_SHA256 = ""
+
 BG_ROOT = "#090b10"
 BG_CARD = "#10141e"
 BG_LIST = "#0d1018"
@@ -191,6 +217,7 @@ class Light67App:
             on_track_end=self._on_engine_track_end,
             on_metadata=self._on_engine_metadata,
             on_state=self._on_engine_state,
+            on_error=self._on_engine_error,
             initial_volume=int(self.config.get("volume", 75)),
             initial_eq=self.eq_mode,
         )
@@ -1069,7 +1096,7 @@ class Light67App:
     def open_import_modal(self) -> None:
         win = tk.Toplevel(self.root)
         win.title("Import Playlists & Liked Songs")
-        win.geometry("520x420")
+        win.geometry("520x475")
         win.resizable(False, False)
         win.configure(bg=BG_ROOT)
         win.transient(self.root)
@@ -1265,6 +1292,25 @@ class Light67App:
                     cid_entry.configure(fg=FG_TEXT)
             cid_entry.bind("<FocusIn>", clear_ph)
 
+        # --- SECTION 4: GraphQL API (Persisted Query) ---
+        tk.Frame(body, bg=BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(2, 8))
+        gql_row = tk.Frame(body, bg=BG_ROOT)
+        gql_row.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            gql_row,
+            text="4. GraphQL API (Persisted Query / Bearer Token):",
+            bg=BG_ROOT, fg=ACCENT_PURPLE, font=FONT_BOLD, anchor="w",
+        ).pack(side=tk.LEFT)
+        btn_gql_open = tk.Button(
+            gql_row,
+            text="IMPORT VIA GRAPHQL...",
+            command=lambda: self._open_graphql_import_modal(win, finish_import),
+            bg=BG_BTN, fg=ACCENT_PURPLE, activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT, font=FONT_BOLD, padx=10, pady=3, cursor="hand2",
+        )
+        btn_gql_open.pack(side=tk.RIGHT)
+        bind_hover(btn_gql_open, BG_BTN, BG_BTN_HOVER)
+
         status_var = tk.StringVar(value="Ready to import.")
         tk.Label(
             body, textvariable=status_var, bg=BG_ROOT, fg=ACCENT_CYAN,
@@ -1371,6 +1417,627 @@ class Light67App:
         btn_sp_sync.pack(side=tk.LEFT)
         bind_hover(btn_sp_sync, BG_BTN, BG_BTN_HOVER)
 
+    def _open_graphql_import_modal(
+        self,
+        parent_win: tk.Toplevel,
+        finish_import,
+    ) -> None:
+        """Modal UI for importing tracks via browser login (GraphQL) or local JSON dump."""
+        gql_win = tk.Toplevel(parent_win)
+        gql_win.title("Import via GraphQL API")
+        gql_win.geometry("500x215")
+        gql_win.resizable(False, False)
+        gql_win.configure(bg=BG_ROOT)
+        gql_win.transient(parent_win)
+        gql_win.grab_set()
+        icon_path = find_icon_path()
+        if icon_path:
+            try:
+                gql_win.iconbitmap(icon_path)
+            except Exception:
+                pass
+        apply_win11_dark_titlebar(gql_win)
+
+        hdr = tk.Frame(gql_win, bg=BG_CARD, padx=14, pady=10)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text="GRAPHQL API IMPORT",
+            bg=BG_CARD, fg=ACCENT_PURPLE, font=FONT_TITLE, anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text="Sign in via browser to import tracks automatically, or load a local JSON dump.",
+            bg=BG_CARD, fg=FG_DIM, font=FONT_SMALL, anchor="w",
+        ).pack(fill=tk.X, pady=(2, 0))
+
+        body = tk.Frame(gql_win, bg=BG_ROOT, padx=14, pady=10)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        login_url_var = tk.StringVar(
+            value=str(self.config.get("graphql_login_url") or DEFAULT_GRAPHQL_LOGIN_URL)
+        )
+        endpoint_var = tk.StringVar(
+            value=str(self.config.get("graphql_endpoint_url") or DEFAULT_GRAPHQL_ENDPOINT)
+        )
+        saved_remember = bool(self.config.get("graphql_remember_token", False))
+        token_var = tk.StringVar(
+            value=str(self.config.get("graphql_bearer_token", "")) if saved_remember else ""
+        )
+        remember_var = tk.BooleanVar(value=saved_remember)
+        op_var = tk.StringVar(
+            value=str(self.config.get("graphql_operation_name") or DEFAULT_GRAPHQL_OPERATION)
+        )
+        hash_var = tk.StringVar(
+            value=str(self.config.get("graphql_sha256_hash") or DEFAULT_GRAPHQL_SHA256)
+        )
+
+        # --- Main view: Primary 1-Click Actions ---
+        btn_row = tk.Frame(body, bg=BG_ROOT)
+        btn_row.pack(fill=tk.X, pady=(0, 8))
+
+        btn_browser_auth = tk.Button(
+            btn_row, text="SIGN IN IN BROWSER & IMPORT",
+            bg=ACCENT_PURPLE, fg="#0b0814", relief=tk.FLAT,
+            font=FONT_BOLD, padx=14, pady=6, cursor="hand2",
+        )
+        btn_browser_auth.pack(side=tk.LEFT, padx=(0, 6))
+
+        btn_json = tk.Button(
+            btn_row, text="IMPORT JSON FILE",
+            bg=BG_BTN, fg=ACCENT_GOLD, activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT, font=FONT_BOLD, padx=10, pady=6, cursor="hand2",
+        )
+        btn_json.pack(side=tk.LEFT, padx=(0, 6))
+        bind_hover(btn_json, BG_BTN, BG_BTN_HOVER)
+
+        btn_cancel = tk.Button(
+            btn_row, text="CANCEL", state=tk.DISABLED,
+            bg=BG_BTN, fg=ACCENT_RADIO, activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT, font=FONT_BOLD, padx=10, pady=6, cursor="hand2",
+        )
+        btn_cancel.pack(side=tk.LEFT)
+        bind_hover(btn_cancel, BG_BTN, BG_BTN_HOVER)
+
+        # --- Progress bar + status ---
+        prog_bg = tk.Canvas(
+            body, height=8, bg=BG_INPUT, highlightthickness=0, bd=0,
+        )
+        prog_bg.pack(fill=tk.X, pady=(2, 4))
+        prog_fill = prog_bg.create_rectangle(0, 0, 0, 8, fill=ACCENT_PURPLE, width=0)
+
+        gql_status_var = tk.StringVar(value="Ready to import.")
+        tk.Label(
+            body, textvariable=gql_status_var, bg=BG_ROOT, fg=ACCENT_CYAN,
+            font=FONT_SMALL, anchor="w", wraplength=470,
+        ).pack(fill=tk.X, pady=(0, 6))
+
+        # --- Collapsible Advanced / Manual Mode ---
+        adv_expanded = {"open": False}
+
+        adv_toggle_row = tk.Frame(body, bg=BG_ROOT)
+        adv_toggle_row.pack(fill=tk.X, pady=(2, 2))
+
+        adv_frame = tk.Frame(body, bg=BG_CARD, padx=10, pady=8)
+
+        # Manual Bearer Token controls (inside Advanced / Manual Mode)
+        tk.Label(
+            adv_frame, text="Bearer Token (manual / debug):",
+            bg=BG_CARD, fg=FG_DIM, font=FONT_SMALL, anchor="w",
+        ).pack(fill=tk.X, pady=(0, 1))
+        tok_row = tk.Frame(adv_frame, bg=BG_CARD)
+        tok_row.pack(fill=tk.X)
+        ent_token = tk.Entry(
+            tok_row, textvariable=token_var, show="*", bg=BG_INPUT, fg=FG_TEXT,
+            insertbackground=ACCENT_PURPLE, relief=tk.FLAT, font=FONT_MONO,
+        )
+        ent_token.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3, padx=(0, 6))
+
+        token_visible = {"show": False}
+
+        def toggle_token() -> None:
+            token_visible["show"] = not token_visible["show"]
+            ent_token.configure(show="" if token_visible["show"] else "*")
+            btn_toggle_tok.configure(text="HIDE" if token_visible["show"] else "SHOW")
+
+        btn_toggle_tok = tk.Button(
+            tok_row, text="SHOW", command=toggle_token,
+            bg=BG_BTN, fg=FG_DIM, activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT, font=FONT_SMALL, padx=8, pady=3, cursor="hand2",
+        )
+        btn_toggle_tok.pack(side=tk.LEFT, padx=(0, 6))
+        bind_hover(btn_toggle_tok, BG_BTN, BG_BTN_HOVER)
+
+        btn_start = tk.Button(
+            tok_row, text="IMPORT TOKEN",
+            bg=BG_BTN, fg=ACCENT_PURPLE, activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT, font=FONT_BOLD, padx=8, pady=3, cursor="hand2",
+        )
+        btn_start.pack(side=tk.LEFT)
+        bind_hover(btn_start, BG_BTN, BG_BTN_HOVER)
+
+        tk.Checkbutton(
+            adv_frame,
+            text="Remember token in config.json",
+            variable=remember_var,
+            bg=BG_CARD, fg=FG_DIM, selectcolor=BG_INPUT,
+            activebackground=BG_CARD, activeforeground=FG_TEXT, font=FONT_SMALL,
+        ).pack(anchor="w", pady=(2, 2))
+
+        def add_adv_field(label_text: str, var: tk.StringVar) -> tk.Entry:
+            tk.Label(
+                adv_frame, text=label_text, bg=BG_CARD, fg=FG_DIM, font=FONT_SMALL, anchor="w",
+            ).pack(fill=tk.X, pady=(3, 1))
+            ent = tk.Entry(
+                adv_frame, textvariable=var, bg=BG_INPUT, fg=FG_TEXT,
+                insertbackground=ACCENT_PURPLE, relief=tk.FLAT, font=FONT_MONO,
+            )
+            ent.pack(fill=tk.X, ipady=3)
+            return ent
+
+        ent_login_url = add_adv_field("Login URL:", login_url_var)
+        ent_endpoint = add_adv_field("Endpoint URL:", endpoint_var)
+        ent_op = add_adv_field("Operation Name:", op_var)
+        ent_hash = add_adv_field("SHA-256 Hash:", hash_var)
+
+        def set_advanced_open(opened: bool) -> None:
+            adv_expanded["open"] = opened
+            if opened:
+                adv_frame.pack(fill=tk.X, pady=(4, 4), after=adv_toggle_row)
+                btn_adv.configure(text="▾ Advanced / Manual Mode")
+                gql_win.geometry("500x510")
+            else:
+                adv_frame.pack_forget()
+                btn_adv.configure(text="▸ Advanced / Manual Mode")
+                gql_win.geometry("500x215")
+
+        btn_adv = tk.Button(
+            adv_toggle_row,
+            text="▸ Advanced / Manual Mode",
+            command=lambda: set_advanced_open(not adv_expanded["open"]),
+            bg=BG_ROOT, fg=FG_DIM, activebackground=BG_ROOT, activeforeground=ACCENT_PURPLE,
+            relief=tk.FLAT, font=FONT_SMALL, padx=0, pady=2, anchor="w", cursor="hand2",
+        )
+        btn_adv.pack(side=tk.LEFT)
+
+        cancel_event = threading.Event()
+        running = {"active": False}
+        gql_win.bind("<Destroy>", lambda _e: cancel_event.set())
+
+        def _dicts_to_tracks(raw_tracks: List[dict]) -> List[Track]:
+            converted: List[Track] = []
+            for item in raw_tracks:
+                t_title = (item.get("title") or "").strip()
+                t_artist = (item.get("artist") or "").strip()
+                t_uri = (item.get("uri") or "").strip()
+                t_cover = (item.get("cover_url") or "").strip()
+                if not t_title and not t_uri:
+                    continue
+                search_url = f"{t_artist} {t_title}".strip() or t_uri
+                converted.append(
+                    Track(
+                        title=t_title or t_uri,
+                        artist=t_artist or "GraphQL Import",
+                        source="spotify",
+                        url=search_url,
+                        is_live=False,
+                        cover_url=t_cover,
+                    )
+                )
+            return converted
+
+        def set_progress_bar(fetched: int, total: Optional[int]) -> None:
+            if not gql_win.winfo_exists():
+                return
+            w = max(1, prog_bg.winfo_width())
+            if total and total > 0:
+                ratio = min(1.0, max(0.0, fetched / total))
+                gql_status_var.set(f"Loaded: {fetched} / {total}")
+            else:
+                ratio = min(0.95, 1.0 - (1.0 / (1.0 + fetched / 100.0))) if fetched > 0 else 0.0
+                gql_status_var.set(f"Loaded: {fetched}")
+            prog_bg.coords(prog_fill, 0, 0, int(w * ratio), 8)
+
+        def set_controls_busy(busy: bool) -> None:
+            running["active"] = busy
+            if not gql_win.winfo_exists():
+                return
+            st = tk.DISABLED if busy else tk.NORMAL
+            for w in (ent_login_url, ent_endpoint, ent_token, ent_op, ent_hash, btn_start, btn_json, btn_browser_auth):
+                w.configure(state=st)
+            btn_browser_auth.configure(
+                text="WORKING..." if busy else "SIGN IN IN BROWSER & IMPORT"
+            )
+            btn_cancel.configure(state=tk.NORMAL if busy else tk.DISABLED)
+
+        def do_cancel() -> None:
+            if running["active"]:
+                cancel_event.set()
+                gql_status_var.set("Cancelling import...")
+                btn_cancel.configure(state=tk.DISABLED)
+
+        def do_import_json() -> None:
+            path = filedialog.askopenfilename(
+                parent=gql_win,
+                title="Select GraphQL JSON Dump",
+                filetypes=[("JSON Files", "*.json"), ("All Files", "*.*")],
+            )
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    payload = json.load(f)
+                parsed = parse_tracks_response(payload)
+                converted = _dicts_to_tracks(parsed)
+                if not converted:
+                    gql_status_var.set("No tracks found in JSON file.")
+                    return
+                base_name = os.path.splitext(os.path.basename(path))[0] or "JSON Import"
+                gql_win.destroy()
+                if parent_win.winfo_exists():
+                    finish_import(base_name, converted)
+            except Exception as exc:
+                gql_status_var.set(f"JSON error: {str(exc)[:100]}")
+
+        def _resolved_settings() -> Tuple[str, str, str, str]:
+            login_url = login_url_var.get().strip() or DEFAULT_GRAPHQL_LOGIN_URL
+            ep = endpoint_var.get().strip() or DEFAULT_GRAPHQL_ENDPOINT
+            op = op_var.get().strip() or DEFAULT_GRAPHQL_OPERATION
+            sha = hash_var.get().strip() or DEFAULT_GRAPHQL_SHA256
+            return login_url, ep, op, sha
+
+        def _persist_gql_settings(login_url: str, ep: str, op: str, sha: str, tok: Optional[str] = None) -> None:
+            self.config["graphql_login_url"] = login_url
+            self.config["graphql_endpoint_url"] = ep
+            self.config["graphql_operation_name"] = op
+            self.config["graphql_sha256_hash"] = sha
+            self.config["graphql_remember_token"] = bool(remember_var.get())
+            if remember_var.get() and tok is not None:
+                self.config["graphql_bearer_token"] = tok
+            elif not remember_var.get():
+                self.config.pop("graphql_bearer_token", None)
+            self._persist_config()
+
+        def _is_valid_sha256_hash(sha: str) -> bool:
+            s = (sha or "").strip()
+            if not s or all(ch == "0" for ch in s):
+                return False
+            return True
+
+        def _clear_cached_config_token() -> None:
+            self.config.pop("graphql_bearer_token", None)
+            self._persist_config()
+
+        def do_start() -> None:
+            login_url, ep, op, sha = _resolved_settings()
+            tok = token_var.get().strip()
+
+            if not tok:
+                gql_status_var.set("Paste a Bearer token first, or click SIGN IN IN BROWSER & IMPORT.")
+                return
+            if not _is_valid_sha256_hash(sha):
+                if not adv_expanded["open"]:
+                    set_advanced_open(True)
+                gql_status_var.set(
+                    "Invalid SHA-256 Hash: set a real persisted query hash in Advanced / Manual Mode (cannot be empty or all zeros)."
+                )
+                return
+
+            _persist_gql_settings(login_url, ep, op, sha, tok=tok)
+
+            cancel_event.clear()
+            set_controls_busy(True)
+            prog_bg.coords(prog_fill, 0, 0, 0, 8)
+            gql_status_var.set("Loaded: 0")
+
+            def on_progress(fetched: int, total: Optional[int]) -> None:
+                self.root.after(0, lambda f=fetched, t=total: set_progress_bar(f, t))
+
+            def worker() -> None:
+                try:
+                    raw_tracks = import_from_bearer_token(
+                        endpoint_url=ep,
+                        bearer_token=tok,
+                        operation_name=op,
+                        sha256_hash=sha,
+                        on_progress=on_progress,
+                        cancel_check=cancel_event.is_set,
+                    )
+                    converted = _dicts_to_tracks(raw_tracks)
+
+                    def apply_tracks() -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        if not converted:
+                            gql_status_var.set("No tracks found in API response.")
+                            return
+                        gql_win.destroy()
+                        if parent_win.winfo_exists():
+                            finish_import(op or "GraphQL Import", converted)
+
+                    self.root.after(0, apply_tracks)
+
+                except GraphQLCancelledError:
+                    def on_cancelled() -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set("Import cancelled.")
+                    self.root.after(0, on_cancelled)
+
+                except GraphQLAuthError as exc:
+                    status_code = exc.status_code
+                    err_msg = str(exc)
+                    def on_auth_err(sc=status_code, m=err_msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"HTTP {sc}: {m[:120]}")
+                    self.root.after(0, on_auth_err)
+
+                except GraphQLRateLimitError as exc:
+                    retry_s = exc.retry_after
+                    def on_rate_err(r=retry_s) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        if r is not None:
+                            gql_status_var.set(f"HTTP 429: Rate limited. Retry after {int(round(r))}s.")
+                        else:
+                            gql_status_var.set("HTTP 429: Rate limited. Try again later.")
+                    self.root.after(0, on_rate_err)
+
+                except GraphQLHTTPError as exc:
+                    sc = exc.status_code
+                    detail = (exc.body or str(exc)).strip()
+                    def on_http_err(code=sc, d=detail) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"HTTP {code}: {d[:120]}")
+                    self.root.after(0, on_http_err)
+
+                except GraphQLResponseError as exc:
+                    msg = str(exc)
+                    def on_gql_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"GraphQL error: {m[:120]}")
+                    self.root.after(0, on_gql_err)
+
+                except GraphQLClientError as exc:
+                    msg = str(exc)
+                    def on_client_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"Network/API error: {m[:120]}")
+                    self.root.after(0, on_client_err)
+
+                except Exception as exc:
+                    msg = str(exc)
+                    def on_other_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"Import error: {m[:120]}")
+                    self.root.after(0, on_other_err)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def do_browser_login() -> None:
+            login_url, ep, op, sha = _resolved_settings()
+            _persist_gql_settings(login_url, ep, op, sha)
+
+            cancel_event.clear()
+            set_controls_busy(True)
+            prog_bg.coords(prog_fill, 0, 0, 0, 8)
+            gql_status_var.set("Waiting for browser login...")
+
+            def on_auth_status(msg: str) -> None:
+                self.root.after(
+                    0,
+                    lambda m=msg: gql_win.winfo_exists() and gql_status_var.set(m),
+                )
+
+            def on_progress(fetched: int, total: Optional[int]) -> None:
+                self.root.after(0, lambda f=fetched, t=total: set_progress_bar(f, t))
+
+            def worker() -> None:
+                try:
+                    capture = acquire_graphql_session_via_browser(
+                        start_url=login_url,
+                        timeout_sec=180.0,
+                        on_status=on_auth_status,
+                        cancel_check=cancel_event.is_set,
+                        target_domain=ep or login_url,
+                        target_endpoint=ep,
+                        preferred_operation=op,
+                        wait_for_hash_sec=15.0,
+                    )
+                    captured_token = capture.bearer_token
+                    if not captured_token or len(captured_token.strip()) < 20:
+                        raise BrowserAuthError("Captured token was empty or invalid.")
+
+                    eff_ep = capture.endpoint_url or ep
+                    eff_op = capture.operation_name or op
+                    eff_sha = capture.sha256_hash if _is_valid_sha256_hash(capture.sha256_hash) else sha
+
+                    # Auto-fill captured endpoint / operationName / sha256Hash in UI & config
+                    def sync_captured_meta(e=eff_ep, o=eff_op, h=eff_sha, t=captured_token) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        if e:
+                            endpoint_var.set(e)
+                        if o:
+                            op_var.set(o)
+                        if _is_valid_sha256_hash(h):
+                            hash_var.set(h)
+                        token_var.set(t)
+                        _persist_gql_settings(login_url, e, o, h, tok=t if remember_var.get() else None)
+
+                    self.root.after(0, sync_captured_meta)
+
+                    if not _is_valid_sha256_hash(eff_sha):
+                        def on_missing_hash() -> None:
+                            if not gql_win.winfo_exists():
+                                return
+                            set_controls_busy(False)
+                            gql_status_var.set(
+                                "Token captured, but query SHA-256 hash was not intercepted. "
+                                "Use IMPORT JSON FILE or Exportify CSV / M3U in the IMPORT window."
+                            )
+                        self.root.after(0, on_missing_hash)
+                        return
+
+                    self.root.after(
+                        0,
+                        lambda o=eff_op: gql_win.winfo_exists()
+                        and gql_status_var.set(f"Token & query captured ({o}), loading tracks..."),
+                    )
+                    raw_tracks = import_from_bearer_token(
+                        endpoint_url=eff_ep,
+                        bearer_token=captured_token,
+                        operation_name=eff_op,
+                        sha256_hash=eff_sha,
+                        method=capture.method or "POST",
+                        extra_variables=capture.variables or None,
+                        extra_headers=capture.extra_headers or None,
+                        on_progress=on_progress,
+                        cancel_check=cancel_event.is_set,
+                    )
+                    converted = _dicts_to_tracks(raw_tracks)
+
+                    def apply_tracks(tok=captured_token, o=eff_op) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        token_var.set(tok)
+                        if remember_var.get():
+                            self.config["graphql_bearer_token"] = tok
+                            self._persist_config()
+                        set_controls_busy(False)
+                        if not converted:
+                            gql_status_var.set("No tracks found in API response.")
+                            return
+                        gql_win.destroy()
+                        if parent_win.winfo_exists():
+                            finish_import(o or "GraphQL Import", converted)
+
+                    self.root.after(0, apply_tracks)
+
+                except (BrowserAuthCancelledError, GraphQLCancelledError):
+                    def on_cancelled() -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set("Import cancelled.")
+                    self.root.after(0, on_cancelled)
+
+                except BrowserProfileLockedError as exc:
+                    msg = str(exc)
+                    def on_locked(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(m)
+                    self.root.after(0, on_locked)
+
+                except BrowserAuthTimeoutError:
+                    def on_timeout() -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set("Browser login timed out.")
+                    self.root.after(0, on_timeout)
+
+                except BrowserNotFoundError:
+                    def on_no_browser() -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set("No Chromium browser (Chrome/Edge/Brave) found.")
+                    self.root.after(0, on_no_browser)
+
+                except BrowserAuthError as exc:
+                    msg = str(exc)
+                    def on_browser_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"Browser login error: {m[:100]}")
+                    self.root.after(0, on_browser_err)
+
+                except GraphQLAuthError as exc:
+                    sc = exc.status_code
+                    err_msg = str(exc)
+                    def on_auth_err(code=sc, m=err_msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        _clear_cached_config_token()
+                        set_controls_busy(False)
+                        gql_status_var.set(
+                            f"HTTP {code}: {m[:90]} — click SIGN IN IN BROWSER & IMPORT to retry."
+                        )
+                    self.root.after(0, on_auth_err)
+
+                except GraphQLRateLimitError as exc:
+                    retry_s = exc.retry_after
+                    def on_rate_err(r=retry_s) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        if r is not None:
+                            gql_status_var.set(f"HTTP 429: Rate limited. Retry after {int(round(r))}s.")
+                        else:
+                            gql_status_var.set("HTTP 429: Rate limited. Try again later.")
+                    self.root.after(0, on_rate_err)
+
+                except GraphQLHTTPError as exc:
+                    sc = exc.status_code
+                    detail = (exc.body or str(exc)).strip()
+                    def on_http_err(code=sc, d=detail) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"HTTP {code}: {d[:120]}")
+                    self.root.after(0, on_http_err)
+
+                except GraphQLResponseError as exc:
+                    msg = str(exc)
+                    def on_gql_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"GraphQL error: {m[:120]}")
+                    self.root.after(0, on_gql_err)
+
+                except GraphQLClientError as exc:
+                    msg = str(exc)
+                    def on_client_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"Network/API error: {m[:120]}")
+                    self.root.after(0, on_client_err)
+
+                except Exception as exc:
+                    msg = str(exc)
+                    def on_other_err(m=msg) -> None:
+                        if not gql_win.winfo_exists():
+                            return
+                        set_controls_busy(False)
+                        gql_status_var.set(f"Import error: {m[:110]}")
+                    self.root.after(0, on_other_err)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn_browser_auth.configure(command=do_browser_login)
+        btn_json.configure(command=do_import_json)
+        btn_cancel.configure(command=do_cancel)
+        btn_start.configure(command=do_start)
+
     # ---------------------------------------------------------- Playback ----
     def play_selected(self) -> None:
         sel = self.listbox.curselection()
@@ -1387,12 +2054,114 @@ class Light67App:
             self._stream_cache.pop(oldest, None)
         self._stream_cache[key] = (stream, ua, time.monotonic())
 
+    def _log_playback_diag(self, message: str) -> None:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] [playback] {message}"
+        print(line, flush=True)
+        try:
+            base = (
+                os.path.dirname(os.path.abspath(sys.executable))
+                if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__))
+            )
+            with open(os.path.join(base, "playback_debug.log"), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _build_fallback_queries(track: Track) -> List[str]:
+        """Build cleaned fallback search queries for SPOT tracks (strips feat./brackets/extra artists)."""
+        title = (track.title or "").strip()
+        artist = (track.artist or "").strip()
+
+        # Strip "(feat. ...)", "[ft. ...]", "(Remastered ...)", "(Deluxe ...)", etc.
+        clean_title = re.sub(
+            r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|remaster(?:ed)?|deluxe|official|radio\s+edit|bonus|explicit|clean|version)[^\)\]]*[\)\]]",
+            "",
+            title,
+            flags=re.IGNORECASE,
+        )
+        clean_title = re.sub(
+            r"\s+(?:feat\.?|ft\.?|featuring)\s+.+$",
+            "",
+            clean_title,
+            flags=re.IGNORECASE,
+        ).strip()
+        bare_title = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", clean_title).strip()
+
+        primary_artist = re.split(
+            r"\s*(?:,|;|&|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*",
+            artist,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip()
+
+        orig_norm = (track.url or "").strip().lower()
+        candidates: List[str] = []
+        seen = {orig_norm}
+
+        for q in (
+            f"{primary_artist} {clean_title}".strip(),
+            f"{primary_artist} {bare_title}".strip(),
+            f"{artist} {bare_title}".strip(),
+            bare_title,
+        ):
+            q_clean = re.sub(r"\s+", " ", q).strip()
+            if len(q_clean) >= 3 and q_clean.lower() not in seen:
+                seen.add(q_clean.lower())
+                candidates.append(q_clean)
+        return candidates
+
+    def _resolve_track_with_fallbacks(self, track: Track) -> Tuple[str, str]:
+        """Resolve stream URL with diagnostic logging and cleaned fallback queries."""
+        self._log_playback_diag(
+            f"Resolve start | source={track.source} | uri={track.url!r} | "
+            f"title={track.title!r} | artist={track.artist!r}"
+        )
+        try:
+            stream, ua = resolve_playable_stream(track)
+            return (stream, ua)
+        except Exception as primary_exc:
+            self._log_playback_diag(
+                f"Primary resolve failed | uri={track.url!r} | title={track.title!r} | "
+                f"artist={track.artist!r} | error={primary_exc}"
+            )
+            if track.is_live or track.source != "spotify":
+                raise
+
+            last_exc: Exception = primary_exc
+            for fb_query in self._build_fallback_queries(track):
+                self._log_playback_diag(
+                    f"Fallback resolve try | title={track.title!r} | query={fb_query!r}"
+                )
+                fb_track = Track(
+                    title=track.title,
+                    artist=track.artist,
+                    source="spotify",
+                    url=fb_query,
+                    is_live=False,
+                    cover_url=track.cover_url,
+                )
+                try:
+                    stream, ua = resolve_playable_stream(fb_track)
+                    self._log_playback_diag(
+                        f"Fallback resolve OK | title={track.title!r} | query={fb_query!r}"
+                    )
+                    return (stream, ua)
+                except Exception as fb_exc:
+                    last_exc = fb_exc
+                    self._log_playback_diag(
+                        f"Fallback resolve failed | query={fb_query!r} | error={fb_exc}"
+                    )
+            raise last_exc
+
     def _get_cached_or_resolve(self, track: Track) -> Tuple[str, str]:
         if not track.is_live:
             cached = self._stream_cache.get(track.url)
             if cached and (time.monotonic() - cached[2]) < 600:
                 return (cached[0], cached[1])
-        stream, ua = resolve_playable_stream(track)
+        stream, ua = self._resolve_track_with_fallbacks(track)
         if not track.is_live:
             self._cache_stream(track.url, stream, ua)
         return (stream, ua)
@@ -1449,12 +2218,48 @@ class Light67App:
             except Exception as exc:
                 if token != self._play_token:
                     return
+                self._stream_cache.pop(track.url, None)
                 err = str(exc)
-                self.root.after(
-                    0, lambda: self.now_sub_var.set(f"Playback failed: {err[:70]}")
+                self._log_playback_diag(
+                    f"Playback failed | uri={track.url!r} | title={track.title!r} | "
+                    f"artist={track.artist!r} | error={err}"
                 )
+                try:
+                    self.engine.stop()
+                except Exception:
+                    pass
+
+                def on_fail(msg=err) -> None:
+                    if token != self._play_token:
+                        return
+                    self.btn_play.configure(text="▶")
+                    self.time_var.set("--:--")
+                    self._set_seekbar_ratio(0.0)
+                    self.now_sub_var.set(f"Playback failed: {msg[:65]} (Next/retry)")
+
+                self.root.after(0, on_fail)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_engine_error(self, error_detail: str) -> None:
+        """Handle mpv stream load/decode error without hanging at 0:00."""
+        track = self.current_track
+        if track:
+            self._stream_cache.pop(track.url, None)
+            self._log_playback_diag(
+                f"mpv stream error | uri={track.url!r} | title={track.title!r} | "
+                f"artist={track.artist!r} | error={error_detail}"
+            )
+        else:
+            self._log_playback_diag(f"mpv stream error | error={error_detail}")
+
+        def update_ui() -> None:
+            self.btn_play.configure(text="▶")
+            self.time_var.set("--:--")
+            self._set_seekbar_ratio(0.0)
+            self.now_sub_var.set(f"Stream error: {error_detail[:60]} (Next/retry)")
+
+        self.root.after(0, update_ui)
 
     def _on_stream_started(self, track: Track, token: int) -> None:
         if token != self._play_token:

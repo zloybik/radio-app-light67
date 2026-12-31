@@ -260,12 +260,14 @@ class MpvEngine:
         on_track_end: Optional[Callable[[], None]] = None,
         on_metadata: Optional[Callable[[str], None]] = None,
         on_state: Optional[Callable[[dict], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
         initial_volume: int = 75,
         initial_eq: str = "FLAT",
     ) -> None:
         self.on_track_end = on_track_end
         self.on_metadata = on_metadata
         self.on_state = on_state
+        self.on_error = on_error
 
         self.pipe_name = rf"\\.\pipe\light67_mpv_{os.getpid()}"
         self._proc: Optional[subprocess.Popen] = None
@@ -490,6 +492,14 @@ class MpvEngine:
             reason = msg.get("reason", "")
             if self._ignore_next_end:
                 self._ignore_next_end = False
+                return
+            if reason == "error":
+                err_detail = str(msg.get("file_error") or "mpv stream error")
+                self.playing = False
+                self.paused = False
+                self._emit_state()
+                if self.on_error:
+                    self.on_error(err_detail)
                 return
             if reason == "eof" and not self.is_live:
                 self.playing = False
