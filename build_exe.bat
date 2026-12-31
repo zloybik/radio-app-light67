@@ -3,6 +3,8 @@ cd /d "%~dp0"
 echo Building lightweight standalone RadioAppLight67.exe...
 pyinstaller --noconfirm --clean --onefile --windowed ^
   --name "RadioAppLight67" ^
+  --icon "light67.ico" ^
+  --add-data "light67.ico;." ^
   --hidden-import "yt_dlp" ^
   --exclude-module "unittest" ^
   --exclude-module "pydoc" ^

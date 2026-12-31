@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import os
 import random
+import sys
 import threading
 import time
 import tkinter as tk
@@ -106,10 +107,30 @@ def bind_hover(btn: tk.Button, normal_bg: str, hover_bg: str) -> None:
     btn.bind("<Leave>", lambda _e: btn.configure(bg=normal_bg))
 
 
+def find_icon_path() -> Optional[str]:
+    candidates = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(os.path.join(meipass, "light67.ico"))
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "light67.ico"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "light67.ico"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 class Light67App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Radio APP Light 67")
+        icon_path = find_icon_path()
+        if icon_path:
+            try:
+                self.root.iconbitmap(icon_path)
+            except Exception:
+                pass
         self.root.geometry("680x560")
         self.root.minsize(600, 440)
         self.root.configure(bg=BG_ROOT)
