@@ -19,6 +19,14 @@ from typing import Dict, List, Optional, Tuple
 from discord_rpc import DiscordRPC
 from engine import MpvEngine, enable_win11_efficiency_mode, install_mpv_via_winget
 from hotkeys import GlobalHotkeys
+from updater import (
+    APP_VERSION,
+    UpdateInfo,
+    check_for_update,
+    download_new_exe,
+    launch_self_replace_and_restart,
+    update_source_repo_and_restart,
+)
 from providers import (
     BUILTIN_RADIO_STATIONS,
     Track,
@@ -124,7 +132,7 @@ def find_icon_path() -> Optional[str]:
 class Light67App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Radio APP Light 67")
+        self.root.title(f"Radio APP Light 67  v{APP_VERSION}")
         icon_path = find_icon_path()
         if icon_path:
             try:
@@ -188,6 +196,7 @@ class Light67App:
         self.root.bind("<Map>", self._on_restore)
 
         self.root.after(1500, self._trim_ram_quietly)
+        self.root.after(3000, self._check_updates_async)
         self._schedule_ram_update()
         self._schedule_progress_update()
 
@@ -1314,6 +1323,192 @@ class Light67App:
             self.body_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(10, 6))
             self.root.geometry(self.normal_geometry)
             self.btn_compact.configure(text="GAME BAR")
+
+    # -------------------------------------------------------- Auto-Updater --
+    def _check_updates_async(self) -> None:
+        def worker():
+            info = check_for_update()
+            if info:
+                self.root.after(0, lambda: self._show_update_modal(info))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_update_modal(self, info: UpdateInfo) -> None:
+        win = tk.Toplevel(self.root)
+        win.title(f"Update Available — v{info.latest_version}")
+        win.geometry("460x360")
+        win.resizable(False, False)
+        win.configure(bg=BG_ROOT)
+        win.transient(self.root)
+        win.grab_set()
+
+        icon_path = find_icon_path()
+        if icon_path:
+            try:
+                win.iconbitmap(icon_path)
+            except Exception:
+                pass
+        apply_win11_dark_titlebar(win)
+
+        # Header
+        hdr = tk.Frame(
+            win, bg=BG_CARD, padx=14, pady=10,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        hdr.pack(fill=tk.X)
+
+        tk.Label(
+            hdr,
+            text=f"⚡ UPDATE AVAILABLE  •  v{info.current_version} → v{info.latest_version}",
+            bg=BG_CARD,
+            fg=ACCENT_CYAN,
+            font=FONT_TITLE,
+            anchor="w",
+        ).pack(fill=tk.X)
+
+        tk.Label(
+            hdr,
+            text=info.title,
+            bg=BG_CARD,
+            fg=FG_DIM,
+            font=FONT_SMALL,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(2, 0))
+
+        # Changelog body
+        body = tk.Frame(win, bg=BG_ROOT, padx=14, pady=10)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body,
+            text="CHANGELOG",
+            bg=BG_ROOT,
+            fg=FG_DIM,
+            font=FONT_BOLD,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        text_wrap = tk.Frame(
+            body, bg=BG_LIST,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        text_wrap.pack(fill=tk.BOTH, expand=True)
+
+        sb = tk.Scrollbar(text_wrap, bg=BG_CARD, troughcolor=BG_ROOT, relief=tk.FLAT)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        txt = tk.Text(
+            text_wrap,
+            bg=BG_LIST,
+            fg=FG_TEXT,
+            relief=tk.FLAT,
+            highlightthickness=0,
+            font=FONT_MAIN,
+            wrap=tk.WORD,
+            padx=8,
+            pady=6,
+            yscrollcommand=sb.set,
+        )
+        txt.insert("1.0", info.changelog)
+        txt.configure(state=tk.DISABLED)
+        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb.config(command=txt.yview)
+
+        # Progress bar + status
+        status_var = tk.StringVar(
+            value="Click UPDATE NOW to automatically install and restart."
+        )
+        tk.Label(
+            body,
+            textvariable=status_var,
+            bg=BG_ROOT,
+            fg=ACCENT_CYAN,
+            font=FONT_SMALL,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(8, 4))
+
+        prog_canvas = tk.Canvas(body, height=6, bg=BG_INPUT, highlightthickness=0)
+        prog_canvas.pack(fill=tk.X)
+        prog_fill = prog_canvas.create_rectangle(0, 0, 0, 6, fill=ACCENT_CYAN, width=0)
+
+        # Footer Buttons
+        btns = tk.Frame(win, bg=BG_CARD, padx=14, pady=10)
+        btns.pack(fill=tk.X, side=tk.BOTTOM)
+
+        btn_later = tk.Button(
+            btns,
+            text="LATER",
+            command=win.destroy,
+            bg=BG_BTN,
+            fg=FG_DIM,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=FG_TEXT,
+            relief=tk.FLAT,
+            font=FONT_BOLD,
+            padx=14,
+            pady=5,
+            cursor="hand2",
+        )
+        btn_later.pack(side=tk.RIGHT)
+        bind_hover(btn_later, BG_BTN, BG_BTN_HOVER)
+
+        def start_update() -> None:
+            btn_update.configure(state=tk.DISABLED, text="UPDATING...")
+            btn_later.configure(state=tk.DISABLED)
+
+            def on_prog(done: int, total: int) -> None:
+                def ui():
+                    w = max(1, prog_canvas.winfo_width())
+                    if total > 0:
+                        ratio = min(1.0, done / total)
+                        prog_canvas.coords(prog_fill, 0, 0, int(w * ratio), 6)
+                        status_var.set(
+                            f"Downloading... {ratio * 100:.0f}% "
+                            f"({done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB)"
+                        )
+                    else:
+                        status_var.set(f"Downloading... {done / (1024 * 1024):.1f} MB")
+                self.root.after(0, ui)
+
+            def worker():
+                try:
+                    if getattr(sys, "frozen", False):
+                        staged = download_new_exe(info, on_progress=on_prog)
+                        self.root.after(0, lambda: status_var.set("Installing & restarting..."))
+                        launch_self_replace_and_restart(staged)
+                        self.root.after(200, self.on_close)
+                    else:
+                        self.root.after(0, lambda: status_var.set("Pulling latest version via git..."))
+                        ok, msg = update_source_repo_and_restart()
+                        if ok:
+                            self.root.after(0, lambda: status_var.set(msg))
+                            self.root.after(250, self.on_close)
+                        else:
+                            raise RuntimeError(msg)
+                except Exception as exc:
+                    err = str(exc)
+                    def on_fail():
+                        status_var.set(f"Update failed: {err[:70]}")
+                        btn_update.configure(state=tk.NORMAL, text="RETRY")
+                        btn_later.configure(state=tk.NORMAL)
+                    self.root.after(0, on_fail)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn_update = tk.Button(
+            btns,
+            text="UPDATE NOW",
+            command=start_update,
+            bg=ACCENT_CYAN,
+            fg="#061016",
+            activebackground="#5cf0ff",
+            relief=tk.FLAT,
+            font=FONT_BOLD,
+            padx=16,
+            pady=5,
+            cursor="hand2",
+        )
+        btn_update.pack(side=tk.RIGHT, padx=(0, 8))
 
     def on_close(self) -> None:
         self._stop_medved_poll()

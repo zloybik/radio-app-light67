@@ -52,6 +52,8 @@ Modern music apps wrap an entire Chromium browser just to decode an audio stream
   - **Off by default** (0% overhead). Zero external libraries — talks directly to Discord's local Windows Named Pipe.
   - Displays `Listening` status with **real album cover art** and track progress timer.
   - **Right-click `RPC`** in the header to set your own custom Discord Application ID.
+- **🔄 Full Automatic Self-Updater**
+  - Checks GitHub Releases silently on startup, pops up a dark **Changelog** notification (`UPDATE NOW` / `LATER`), downloads the new `.exe` with a live progress bar, atomically replaces itself, and relaunches automatically — zero manual steps.
 - **⏱️ Extras**
   - Sleep timer (`15m / 30m / 60m`), Shuffle (`🔀`), Repeat (`🔁 / 🔂`), Quick Seek (`-10s / +10s`), Favorites (`★`), right-click context menu, and persistent settings (`config.json`).
 
