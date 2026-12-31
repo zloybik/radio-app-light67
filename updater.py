@@ -19,7 +19,7 @@ from typing import Callable, Optional, Tuple
 
 import requests
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 GITHUB_REPO = "zloybik/radio-app-light67"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -134,45 +134,63 @@ def download_new_exe(
 
 
 def launch_self_replace_and_restart(staged_exe_path: str) -> None:
-    """Spawn a hidden batch script that waits for exit, swaps .exe, and relaunches."""
+    """Spawn a hidden PowerShell script that waits for exit, swaps .exe, and relaunches.
+
+    Uses UTF-8 with BOM (.ps1) so Unicode paths (Japanese, Cyrillic, etc.) work reliably.
+    """
     current_exe = os.path.abspath(sys.executable)
     pid = os.getpid()
-    bat_path = os.path.join(tempfile.gettempdir(), f"light67_updater_{pid}.bat")
+    ps1_path = os.path.join(tempfile.gettempdir(), f"light67_updater_{pid}.ps1")
 
-    script = f"""@echo off
-setlocal
-set "PID={pid}"
-set "SRC={staged_exe_path}"
-set "DST={current_exe}"
+    def _ps_quote(p: str) -> str:
+        return "'" + p.replace("'", "''") + "'"
 
-:waitloop
-tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
-if "%ERRORLEVEL%"=="0" (
-    timeout /t 1 /nobreak >NUL
-    goto waitloop
-)
+    script = f"""$ErrorActionPreference = 'SilentlyContinue'
+$pidToWait = {pid}
+$src = {_ps_quote(staged_exe_path)}
+$dst = {_ps_quote(current_exe)}
 
-set /a tries=0
-:moveloop
-move /Y "%SRC%" "%DST%" >NUL 2>&1
-if errorlevel 1 (
-    set /a tries+=1
-    if %tries% LSS 15 (
-        timeout /t 1 /nobreak >NUL
-        goto moveloop
-    )
-    exit /b 1
-)
+for ($i = 0; $i -lt 40; $i++) {{
+    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{
+        break
+    }}
+    Start-Sleep -Milliseconds 300
+}}
+Start-Sleep -Milliseconds 500
 
-start "" "%DST%"
-del "%~f0" >NUL 2>&1
+$swapped = $false
+for ($tries = 0; $tries -lt 25; $tries++) {{
+    try {{
+        if (Test-Path -LiteralPath $src) {{
+            Move-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+            $swapped = $true
+            break
+        }}
+    }} catch {{
+        Start-Sleep -Milliseconds 500
+    }}
+}}
+
+if ($swapped -and (Test-Path -LiteralPath $dst)) {{
+    Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)
+}}
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 """
-    with open(bat_path, "w", encoding="utf-8") as f:
+    with open(ps1_path, "w", encoding="utf-8-sig") as f:
         f.write(script)
 
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     subprocess.Popen(
-        ["cmd.exe", "/c", bat_path],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            ps1_path,
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
