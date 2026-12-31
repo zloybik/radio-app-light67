@@ -171,9 +171,18 @@ def sync_spotify_account(
 
     # 1. Fetch all Liked Songs
     liked: List[Track] = []
+    liked_err: Optional[str] = None
     next_url: Optional[str] = "https://api.spotify.com/v1/me/tracks?limit=50"
     while next_url:
         r = sess.get(next_url, timeout=15)
+        if r.status_code == 403:
+            detail = ""
+            try:
+                detail = r.json().get("error", {}).get("message") or r.text[:100]
+            except Exception:
+                detail = r.text[:100]
+            liked_err = f"403 ({detail.strip()})"
+            break
         r.raise_for_status()
         data = r.json()
         for item in data.get("items") or []:
@@ -189,6 +198,18 @@ def sync_spotify_account(
     next_url = "https://api.spotify.com/v1/me/playlists?limit=50"
     while next_url:
         r = sess.get(next_url, timeout=15)
+        if r.status_code == 403:
+            detail = ""
+            try:
+                detail = r.json().get("error", {}).get("message") or r.text[:100]
+            except Exception:
+                detail = r.text[:100]
+            if not liked:
+                sess.close()
+                raise RuntimeError(
+                    f"Spotify 403: {detail.strip() or 'Enable Web API & add your email in User Management, or use Exportify (Step 1)'}"
+                )
+            break
         r.raise_for_status()
         data = r.json()
         for pl in data.get("items") or []:
@@ -221,4 +242,6 @@ def sync_spotify_account(
             playlists_out[pl_name] = pl_tracks
 
     sess.close()
+    if not liked and not playlists_out and liked_err:
+        raise RuntimeError(f"Spotify {liked_err} — use Exportify (Step 1) or enable Web API in Dashboard")
     return (liked, playlists_out)
