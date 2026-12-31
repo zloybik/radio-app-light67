@@ -16,7 +16,7 @@ from tkinter import messagebox, simpledialog
 from typing import Dict, List, Optional, Tuple
 
 from discord_rpc import DiscordRPC
-from engine import MpvEngine, enable_win11_efficiency_mode
+from engine import MpvEngine, enable_win11_efficiency_mode, install_mpv_via_winget
 from hotkeys import GlobalHotkeys
 from providers import (
     BUILTIN_RADIO_STATIONS,
@@ -577,6 +577,8 @@ class Light67App:
     def _start_engine_and_hotkeys(self) -> None:
         try:
             self.engine.start()
+        except FileNotFoundError:
+            self._offer_mpv_auto_install()
         except Exception as exc:
             messagebox.showerror("Light 67 — Audio Engine", str(exc))
 
@@ -593,6 +595,34 @@ class Light67App:
         self.hotkeys.start()
         if self.rpc_enabled:
             threading.Thread(target=lambda: self.rpc.set_enabled(True), daemon=True).start()
+
+    def _offer_mpv_auto_install(self) -> None:
+        yes = messagebox.askyesno(
+            "Light 67 — First-Time Setup",
+            "mpv audio engine is not installed on this PC.\n\n"
+            "Install it automatically now via winget? (~38 MB, takes ~15s)",
+            parent=self.root,
+        )
+        if not yes:
+            self.now_sub_var.set("mpv missing — install via: winget install shinchiro.mpv")
+            return
+
+        self.now_sub_var.set("Installing mpv audio engine via winget... please wait")
+
+        def worker():
+            ok, msg = install_mpv_via_winget()
+            if ok:
+                try:
+                    self.engine.start()
+                    self.root.after(0, lambda: self.now_sub_var.set(msg))
+                except Exception as exc:
+                    err = str(exc)
+                    self.root.after(0, lambda: messagebox.showerror("Light 67 — Audio Engine", err))
+            else:
+                self.root.after(0, lambda: self.now_sub_var.set(msg))
+                self.root.after(0, lambda: messagebox.showerror("Light 67 — Setup Failed", msg))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # -------------------------------------------------------------- Tabs ----
     def switch_tab(self, tab: str) -> None:

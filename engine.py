@@ -214,6 +214,36 @@ def find_mpv() -> Optional[str]:
     return None
 
 
+def install_mpv_via_winget() -> tuple[bool, str]:
+    """Silently install mpv via Windows winget. Returns (ok, message)."""
+    winget = shutil.which("winget")
+    if not winget:
+        return (False, "winget is not available. Please install mpv manually from mpv.io.")
+    creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        res = subprocess.run(
+            [
+                winget,
+                "install",
+                "--id",
+                "shinchiro.mpv",
+                "-e",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+                "--silent",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+            creationflags=creation_flags,
+        )
+        if find_mpv():
+            return (True, "mpv audio engine installed! Ready to play.")
+        return (False, f"winget exited with code {res.returncode}, mpv.exe still not found.")
+    except Exception as exc:
+        return (False, f"Auto-install failed: {exc}")
+
+
 class MpvEngine:
     """Headless audio-only mpv controller over Windows Named Pipe IPC."""
 

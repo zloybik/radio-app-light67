@@ -92,7 +92,7 @@ winget install shinchiro.mpv
 
 ### Option 1: Standalone `.exe` (Recommended)
 1. Download `RadioAppLight67.exe` from [**Releases**](https://github.com/zloybik/radio-app-light67/releases).
-2. Double-click `RadioAppLight67.exe` and enjoy.
+2. Double-click `RadioAppLight67.exe` — if `mpv` isn't installed yet, the app offers **1-click automatic installation** via `winget` and starts immediately.
 
 ### Option 2: Run from Source
 ```powershell
