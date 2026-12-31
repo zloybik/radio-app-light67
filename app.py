@@ -13,12 +13,18 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog
+from tkinter import filedialog, messagebox, simpledialog
 from typing import Dict, List, Optional, Tuple
 
 from discord_rpc import DiscordRPC
-from engine import MpvEngine, enable_win11_efficiency_mode, install_mpv_via_winget
+from engine import (
+    MpvEngine,
+    enable_win11_efficiency_mode,
+    install_mpv_via_winget,
+    tune_python_gc,
+)
 from hotkeys import GlobalHotkeys
+from playlists import LIKED_NAME, PlaylistManager, import_from_file, import_from_url
 from updater import (
     APP_VERSION,
     UpdateInfo,
@@ -33,11 +39,9 @@ from providers import (
     fetch_radiomedved_channels,
     fetch_radiomedved_now_playing,
     load_config,
-    load_favorites,
     resolve_playable_stream,
     resolve_spotify_input,
     save_config,
-    save_favorites,
     search_radio_browser,
     search_soundcloud,
 )
@@ -159,8 +163,12 @@ class Light67App:
         self._ram_job: Optional[str] = None
         self._progress_job: Optional[str] = None
 
-        # Stream pre-resolve cache: track.url -> (stream_url, ua, timestamp)
+        # Bounded LRU stream pre-resolve cache (max 40 entries -> zero RAM creep)
         self._stream_cache: Dict[str, Tuple[str, str, float]] = {}
+
+        # Playlist library manager (auto-migrates legacy favorites.json)
+        self.pl_manager = PlaylistManager()
+        self.active_playlist_name: str = LIKED_NAME
 
         # State
         self.active_tab = "radio"
@@ -168,7 +176,7 @@ class Light67App:
             "radio": list(BUILTIN_RADIO_STATIONS),
             "spotify": [],
             "soundcloud": [],
-            "favs": load_favorites(),
+            "favs": self.pl_manager.get(LIKED_NAME),
         }
         self.current_playlist: List[Track] = list(BUILTIN_RADIO_STATIONS)
         self.current_index: int = -1
@@ -329,7 +337,7 @@ class Light67App:
             ("radio", "RADIO / MEDVED", ACCENT_RADIO),
             ("spotify", "SPOTIFY", ACCENT_SPOTIFY),
             ("soundcloud", "SOUNDCLOUD", ACCENT_SC),
-            ("favs", "FAVS ★", ACCENT_GOLD),
+            ("favs", "PLAYLISTS ★", ACCENT_GOLD),
         ]
         for idx, (key, label, color) in enumerate(tab_defs):
             col = tk.Frame(tabs_row, bg=BG_ROOT)
@@ -404,6 +412,58 @@ class Light67App:
         self.btn_extra.pack(side=tk.LEFT)
         bind_hover(self.btn_extra, BG_BTN, BG_BTN_HOVER)
 
+        self.btn_save_pl = tk.Button(
+            self.search_frame,
+            text="SAVE PL",
+            command=self.save_current_tab_as_playlist,
+            bg=BG_BTN,
+            fg=ACCENT_GOLD,
+            activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_GOLD,
+            relief=tk.FLAT,
+            font=FONT_BOLD,
+            padx=8,
+            pady=4,
+            cursor="hand2",
+        )
+        bind_hover(self.btn_save_pl, BG_BTN, BG_BTN_HOVER)
+
+        # Playlist Management Bar (shown only on PLAYLISTS ★ tab)
+        self.pl_bar = tk.Frame(
+            self.body_frame, bg=BG_CARD, padx=8, pady=6,
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1,
+        )
+        self.pl_var = tk.StringVar(value=self.active_playlist_name)
+        self.pl_menu = tk.OptionMenu(
+            self.pl_bar, self.pl_var, *self.pl_manager.names(),
+            command=self._on_playlist_selected,
+        )
+        self.pl_menu.configure(
+            bg=BG_INPUT, fg=ACCENT_GOLD, activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_GOLD, highlightthickness=0, relief=tk.FLAT,
+            font=FONT_BOLD, width=22, anchor="w", cursor="hand2",
+        )
+        self.pl_menu["menu"].configure(
+            bg=BG_CARD, fg=FG_TEXT, activebackground=BG_BTN_HOVER,
+            activeforeground=ACCENT_CYAN, font=FONT_SMALL,
+        )
+        self.pl_menu.pack(side=tk.LEFT, padx=(0, 6))
+
+        def mk_pl_btn(text: str, cmd, fg: str = FG_TEXT) -> tk.Button:
+            b = tk.Button(
+                self.pl_bar, text=text, command=cmd, bg=BG_BTN, fg=fg,
+                activebackground=BG_BTN_HOVER, activeforeground=ACCENT_CYAN,
+                relief=tk.FLAT, font=FONT_SMALL, padx=8, pady=4, cursor="hand2",
+            )
+            b.pack(side=tk.LEFT, padx=(0, 4))
+            bind_hover(b, BG_BTN, BG_BTN_HOVER)
+            return b
+
+        mk_pl_btn("+ NEW", self.create_new_playlist, fg=ACCENT_GREEN)
+        mk_pl_btn("IMPORT", self.open_import_modal, fg=ACCENT_CYAN)
+        self.btn_pl_rename = mk_pl_btn("RENAME", self.rename_active_playlist, fg=FG_DIM)
+        self.btn_pl_del = mk_pl_btn("DEL", self.delete_active_playlist, fg=ACCENT_RADIO)
+
         # Context Hint Label
         self.hint_var = tk.StringVar()
         tk.Label(
@@ -450,8 +510,14 @@ class Light67App:
             activebackground=BG_BTN_HOVER, activeforeground=ACCENT_CYAN,
             relief=tk.FLAT, font=FONT_SMALL,
         )
+        self.add_to_pl_menu = tk.Menu(
+            self.ctx_menu, tearoff=0, bg=BG_CARD, fg=FG_TEXT,
+            activebackground=BG_BTN_HOVER, activeforeground=ACCENT_GOLD,
+            relief=tk.FLAT, font=FONT_SMALL,
+        )
         self.ctx_menu.add_command(label="▶  Play", command=self.play_selected)
-        self.ctx_menu.add_command(label="★  Toggle Favorite", command=self._toggle_fav_selected)
+        self.ctx_menu.add_command(label="★  Toggle Liked Songs", command=self._toggle_fav_selected)
+        self.ctx_menu.add_cascade(label="+  Add to Playlist", menu=self.add_to_pl_menu)
         self.ctx_menu.add_command(label="📋 Copy Title", command=self._copy_selected_name)
 
         # Bottom Player Card (always visible, even in Game Bar mode)
@@ -669,9 +735,9 @@ class Light67App:
         }
         hints = {
             "radio": "Radio Medved (radiomedved.ru) + presets. Type a name to search 30,000+ stations.",
-            "spotify": "Paste a Spotify link (track/playlist/album) OR type a song — matches studio originals + SoundCloud.",
-            "soundcloud": "Search SoundCloud directly OR paste a soundcloud.com track/playlist link.",
-            "favs": "Saved favorite stations and tracks. Right-click a track or press ★ to add/remove.",
+            "spotify": "Paste a Spotify link (track/playlist/album) OR search — click SAVE PL to store it locally.",
+            "soundcloud": "Search SoundCloud OR paste track/playlist/likes URL — click SAVE PL to store it locally.",
+            "favs": "Your local playlists & Liked Songs. Click IMPORT to bring playlists from Spotify, SoundCloud, or CSV.",
         }
         for key, btn in self.tab_buttons.items():
             if key == self.active_tab:
@@ -682,18 +748,25 @@ class Light67App:
                 self.tab_bars[key].configure(bg=BORDER_SUBTLE)
 
         self.hint_var.set(hints[self.active_tab])
+        self.btn_save_pl.pack_forget()
+        self.pl_bar.pack_forget()
+
         if self.active_tab == "radio":
             self.btn_extra.configure(text="+ URL")
             self.btn_search.configure(text="SEARCH", bg=ACCENT_RADIO, fg=FG_TEXT)
         elif self.active_tab == "spotify":
             self.btn_extra.configure(text="PASTE")
             self.btn_search.configure(text="LOAD", bg=ACCENT_SPOTIFY, fg="#06120a")
+            self.btn_save_pl.pack(side=tk.LEFT, padx=(5, 0))
         elif self.active_tab == "soundcloud":
             self.btn_extra.configure(text="PASTE")
             self.btn_search.configure(text="SEARCH", bg=ACCENT_SC, fg="#140900")
+            self.btn_save_pl.pack(side=tk.LEFT, padx=(5, 0))
         else:
             self.btn_extra.configure(text="REMOVE")
             self.btn_search.configure(text="FILTER", bg=ACCENT_GOLD, fg="#141004")
+            self.pl_bar.pack(fill=tk.X, pady=(0, 6), before=self.search_frame)
+            self._sync_active_playlist_view()
 
     def _render_list(self, filter_text: str = "") -> None:
         self.listbox.delete(0, tk.END)
@@ -722,7 +795,28 @@ class Light67App:
         if idx >= 0:
             self.listbox.selection_clear(0, tk.END)
             self.listbox.selection_set(idx)
+            # Rebuild dynamic "Add to Playlist" submenu
+            self.add_to_pl_menu.delete(0, tk.END)
+            for pname in self.pl_manager.names():
+                self.add_to_pl_menu.add_command(
+                    label=pname,
+                    command=lambda p=pname: self._add_selected_to_playlist(p),
+                )
             self.ctx_menu.tk_popup(event.x_root, event.y_root)
+
+    def _add_selected_to_playlist(self, playlist_name: str) -> None:
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        tracks = self.tab_tracks.get(self.active_tab, [])
+        if 0 <= sel[0] < len(tracks):
+            t = tracks[sel[0]]
+            added = self.pl_manager.add_track(playlist_name, t)
+            self.now_sub_var.set(
+                f"Added to '{playlist_name}'" if added else f"Already in '{playlist_name}'"
+            )
+            if self.active_tab == "favs" and self.active_playlist_name == playlist_name:
+                self._sync_active_playlist_view()
 
     def _toggle_fav_selected(self) -> None:
         sel = self.listbox.curselection()
@@ -731,17 +825,10 @@ class Light67App:
         tracks = self.tab_tracks.get(self.active_tab, [])
         if 0 <= sel[0] < len(tracks):
             t = tracks[sel[0]]
-            favs = self.tab_tracks["favs"]
-            existing = [i for i, x in enumerate(favs) if x.url == t.url]
-            if existing:
-                favs.pop(existing[0])
-                self.now_sub_var.set("Removed from favorites")
-            else:
-                favs.append(t)
-                self.now_sub_var.set("Added to favorites ★")
-            save_favorites(favs)
+            liked = self.pl_manager.toggle_liked(t)
+            self.now_sub_var.set("Added to ★ Liked Songs" if liked else "Removed from ★ Liked Songs")
             if self.active_tab == "favs":
-                self._render_list()
+                self._sync_active_playlist_view()
 
     def _copy_selected_name(self) -> None:
         sel = self.listbox.curselection()
@@ -862,8 +949,7 @@ class Light67App:
                 stream_url=url.strip(),
             )
             self.tab_tracks["radio"].insert(0, track)
-            self.tab_tracks["favs"].append(track)
-            save_favorites(self.tab_tracks["favs"])
+            self.pl_manager.add_track(LIKED_NAME, track)
             self._render_list()
             self.play_track_from_list(self.tab_tracks["radio"], 0)
         elif self.active_tab in ("spotify", "soundcloud"):
@@ -878,11 +964,228 @@ class Light67App:
             sel = self.listbox.curselection()
             if not sel:
                 return
-            idx = sel[0]
-            if 0 <= idx < len(self.tab_tracks["favs"]):
-                self.tab_tracks["favs"].pop(idx)
-                save_favorites(self.tab_tracks["favs"])
-                self._render_list()
+            if self.pl_manager.remove_index(self.active_playlist_name, sel[0]):
+                self._sync_active_playlist_view()
+
+    # ------------------------------------------------- Playlist Management --
+    def _rebuild_playlist_dropdown(self) -> None:
+        menu = self.pl_menu["menu"]
+        menu.delete(0, tk.END)
+        names = self.pl_manager.names()
+        if self.active_playlist_name not in names:
+            self.active_playlist_name = LIKED_NAME
+        self.pl_var.set(self.active_playlist_name)
+        for name in names:
+            count = len(self.pl_manager.get(name))
+            menu.add_command(
+                label=f"{name}  ({count})",
+                command=lambda n=name: self._on_playlist_selected(n),
+            )
+
+    def _on_playlist_selected(self, name: str) -> None:
+        self.active_playlist_name = name
+        self.pl_var.set(name)
+        self._sync_active_playlist_view()
+
+    def _sync_active_playlist_view(self) -> None:
+        self._rebuild_playlist_dropdown()
+        self.tab_tracks["favs"] = self.pl_manager.get(self.active_playlist_name)
+        is_liked = self.active_playlist_name == LIKED_NAME
+        state = tk.DISABLED if is_liked else tk.NORMAL
+        self.btn_pl_rename.configure(state=state)
+        self.btn_pl_del.configure(state=state)
+        if self.active_tab == "favs":
+            self._render_list()
+
+    def create_new_playlist(self) -> None:
+        name = simpledialog.askstring(
+            "New Playlist", "Enter playlist name:", parent=self.root
+        )
+        if not name or not name.strip():
+            return
+        created = self.pl_manager.create(name)
+        self.active_playlist_name = created
+        self._sync_active_playlist_view()
+        self.now_sub_var.set(f"Created playlist '{created}'")
+
+    def rename_active_playlist(self) -> None:
+        if self.active_playlist_name == LIKED_NAME:
+            return
+        new_name = simpledialog.askstring(
+            "Rename Playlist",
+            "Enter new playlist name:",
+            initialvalue=self.active_playlist_name,
+            parent=self.root,
+        )
+        if not new_name:
+            return
+        renamed = self.pl_manager.rename(self.active_playlist_name, new_name)
+        if renamed:
+            self.active_playlist_name = renamed
+            self._sync_active_playlist_view()
+            self.now_sub_var.set(f"Renamed to '{renamed}'")
+
+    def delete_active_playlist(self) -> None:
+        if self.active_playlist_name == LIKED_NAME:
+            return
+        if not messagebox.askyesno(
+            "Delete Playlist",
+            f"Delete playlist '{self.active_playlist_name}'?",
+            parent=self.root,
+        ):
+            return
+        deleted = self.active_playlist_name
+        self.pl_manager.delete(deleted)
+        self.active_playlist_name = LIKED_NAME
+        self._sync_active_playlist_view()
+        self.now_sub_var.set(f"Deleted playlist '{deleted}'")
+
+    def save_current_tab_as_playlist(self) -> None:
+        tracks = self.tab_tracks.get(self.active_tab, [])
+        if not tracks:
+            self.now_sub_var.set("Nothing loaded to save.")
+            return
+        default_name = self.search_var.get().strip()
+        if default_name.startswith("http"):
+            default_name = "Imported Playlist"
+        name = simpledialog.askstring(
+            "Save as Local Playlist",
+            f"Save {len(tracks)} tracks into a local playlist:",
+            initialvalue=default_name or "My Playlist",
+            parent=self.root,
+        )
+        if not name or not name.strip():
+            return
+        pl_name = name.strip()
+        if pl_name not in self.pl_manager.playlists:
+            pl_name = self.pl_manager.create(pl_name)
+        added = self.pl_manager.add_tracks(pl_name, list(tracks))
+        self.active_playlist_name = pl_name
+        self._rebuild_playlist_dropdown()
+        self.now_sub_var.set(f"Saved {added} tracks to '{pl_name}'")
+
+    def open_import_modal(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("Import Playlists & Liked Songs")
+        win.geometry("480x270")
+        win.resizable(False, False)
+        win.configure(bg=BG_ROOT)
+        win.transient(self.root)
+        win.grab_set()
+        icon_path = find_icon_path()
+        if icon_path:
+            try:
+                win.iconbitmap(icon_path)
+            except Exception:
+                pass
+        apply_win11_dark_titlebar(win)
+
+        hdr = tk.Frame(win, bg=BG_CARD, padx=14, pady=10)
+        hdr.pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text="IMPORT FROM SPOTIFY / SOUNDCLOUD / FILE",
+            bg=BG_CARD, fg=ACCENT_CYAN, font=FONT_TITLE, anchor="w",
+        ).pack(fill=tk.X)
+        tk.Label(
+            hdr,
+            text="Supports Spotify playlists/albums, SoundCloud likes (soundcloud.com/user/likes), Exportify CSV, M3U, TXT.",
+            bg=BG_CARD, fg=FG_DIM, font=FONT_SMALL, anchor="w", wraplength=440, justify="left",
+        ).pack(fill=tk.X, pady=(2, 0))
+
+        body = tk.Frame(win, bg=BG_ROOT, padx=14, pady=12)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body, text="Spotify or SoundCloud URL:", bg=BG_ROOT, fg=FG_TEXT, font=FONT_BOLD, anchor="w"
+        ).pack(fill=tk.X)
+
+        url_var = tk.StringVar()
+        url_entry = tk.Entry(
+            body, textvariable=url_var, bg=BG_INPUT, fg=FG_TEXT,
+            insertbackground=ACCENT_CYAN, relief=tk.FLAT, font=FONT_MAIN,
+        )
+        url_entry.pack(fill=tk.X, ipady=5, pady=(4, 8))
+
+        to_liked_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            body,
+            text="Import directly into ★ Liked Songs (instead of creating a new playlist)",
+            variable=to_liked_var,
+            bg=BG_ROOT, fg=FG_DIM, selectcolor=BG_INPUT,
+            activebackground=BG_ROOT, activeforeground=FG_TEXT, font=FONT_SMALL,
+        ).pack(anchor="w", pady=(0, 8))
+
+        status_var = tk.StringVar(value="Tip: export Spotify Liked Songs via exportify.net -> Import File (.csv)")
+        tk.Label(
+            body, textvariable=status_var, bg=BG_ROOT, fg=ACCENT_GOLD, font=FONT_SMALL, anchor="w", wraplength=440
+        ).pack(fill=tk.X)
+
+        btns = tk.Frame(win, bg=BG_CARD, padx=14, pady=10)
+        btns.pack(fill=tk.X, side=tk.BOTTOM)
+
+        def finish_import(name: str, tracks: List[Track]) -> None:
+            if not tracks:
+                status_var.set("No tracks found.")
+                return
+            target = LIKED_NAME if to_liked_var.get() else self.pl_manager.create(name)
+            added = self.pl_manager.add_tracks(target, tracks)
+            self.active_playlist_name = target
+            self._sync_active_playlist_view()
+            self.now_sub_var.set(f"Imported {added} tracks into '{target}'")
+            win.destroy()
+
+        def do_url_import() -> None:
+            u = url_var.get().strip()
+            if not u:
+                status_var.set("Paste a Spotify or SoundCloud link first.")
+                return
+            status_var.set("Importing tracks... please wait")
+            btn_url.configure(state=tk.DISABLED)
+
+            def worker():
+                try:
+                    name, tracks = import_from_url(u)
+                    self.root.after(0, lambda: finish_import(name, tracks))
+                except Exception as exc:
+                    err = str(exc)
+                    def fail():
+                        status_var.set(f"Error: {err[:75]}")
+                        btn_url.configure(state=tk.NORMAL)
+                    self.root.after(0, fail)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def do_file_import() -> None:
+            path = filedialog.askopenfilename(
+                parent=win,
+                title="Select Spotify CSV (Exportify), M3U, or TXT",
+                filetypes=[
+                    ("Playlist Files", "*.csv *.m3u *.m3u8 *.txt"),
+                    ("All Files", "*.*"),
+                ],
+            )
+            if not path:
+                return
+            try:
+                name, tracks = import_from_file(path)
+                finish_import(name, tracks)
+            except Exception as exc:
+                status_var.set(f"Error: {str(exc)[:75]}")
+
+        btn_url = tk.Button(
+            btns, text="IMPORT URL", command=do_url_import,
+            bg=ACCENT_CYAN, fg="#061016", relief=tk.FLAT, font=FONT_BOLD, padx=12, pady=5, cursor="hand2",
+        )
+        btn_url.pack(side=tk.RIGHT)
+
+        btn_file = tk.Button(
+            btns, text="IMPORT FILE (.CSV / .M3U)", command=do_file_import,
+            bg=BG_BTN, fg=ACCENT_GOLD, activebackground=BG_BTN_HOVER,
+            relief=tk.FLAT, font=FONT_BOLD, padx=10, pady=5, cursor="hand2",
+        )
+        btn_file.pack(side=tk.RIGHT, padx=(0, 8))
+        bind_hover(btn_file, BG_BTN, BG_BTN_HOVER)
 
     # ---------------------------------------------------------- Playback ----
     def play_selected(self) -> None:
@@ -894,6 +1197,12 @@ class Light67App:
         if 0 <= idx < len(tracks):
             self.play_track_from_list(list(tracks), idx)
 
+    def _cache_stream(self, key: str, stream: str, ua: str) -> None:
+        if len(self._stream_cache) >= 40:
+            oldest = min(self._stream_cache, key=lambda k: self._stream_cache[k][2])
+            self._stream_cache.pop(oldest, None)
+        self._stream_cache[key] = (stream, ua, time.monotonic())
+
     def _get_cached_or_resolve(self, track: Track) -> Tuple[str, str]:
         if not track.is_live:
             cached = self._stream_cache.get(track.url)
@@ -901,7 +1210,7 @@ class Light67App:
                 return (cached[0], cached[1])
         stream, ua = resolve_playable_stream(track)
         if not track.is_live:
-            self._stream_cache[track.url] = (stream, ua, time.monotonic())
+            self._cache_stream(track.url, stream, ua)
         return (stream, ua)
 
     def _preresolve_next_async(self, token: int) -> None:
@@ -921,7 +1230,7 @@ class Light67App:
                 return
             try:
                 stream, ua = resolve_playable_stream(nxt_track)
-                self._stream_cache[nxt_track.url] = (stream, ua, time.monotonic())
+                self._cache_stream(nxt_track.url, stream, ua)
             except Exception:
                 pass
 
@@ -983,6 +1292,8 @@ class Light67App:
             cover_url=track.cover_url,
             duration=self.engine.duration,
         )
+        # Keep RAM pinned low after each new stream initializes
+        self.root.after(3000, self._trim_ram_quietly)
         if track.source == "medved" and track.channel_id:
             self._poll_medved_now_playing(track.channel_id, token)
 
@@ -1255,17 +1566,10 @@ class Light67App:
     def toggle_favorite_current(self) -> None:
         if not self.current_track:
             return
-        favs = self.tab_tracks["favs"]
-        existing = [i for i, t in enumerate(favs) if t.url == self.current_track.url]
-        if existing:
-            favs.pop(existing[0])
-            self.now_sub_var.set("Removed from favorites")
-        else:
-            favs.append(self.current_track)
-            self.now_sub_var.set("Added to favorites ★")
-        save_favorites(favs)
+        liked = self.pl_manager.toggle_liked(self.current_track)
+        self.now_sub_var.set("Added to ★ Liked Songs" if liked else "Removed from ★ Liked Songs")
         if self.active_tab == "favs":
-            self._render_list()
+            self._sync_active_playlist_view()
 
     def _on_volume_slide(self, value: str) -> None:
         vol = int(float(value))
@@ -1532,6 +1836,7 @@ class Light67App:
 
 
 def main() -> None:
+    tune_python_gc()
     set_below_normal_priority()
     enable_win11_efficiency_mode()
     root = tk.Tk()

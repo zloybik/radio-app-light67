@@ -51,6 +51,14 @@ class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
     ]
 
 
+def tune_python_gc() -> None:
+    """Raise GC thresholds so cyclic GC never pauses during gameplay."""
+    try:
+        gc.set_threshold(50000, 20, 20)
+    except Exception:
+        pass
+
+
 def enable_win11_efficiency_mode() -> bool:
     """Enable Windows 11 Efficiency Mode (EcoQoS) for the UI process.
 
@@ -305,9 +313,12 @@ class MpvEngine:
             "--vo=null",
             "--no-video",
             "--audio-display=no",
+            "--audio-file-auto=no",
+            "--sub-auto=no",
             "--no-sub",
             "--no-resume-playback",
             "--no-keep-open",
+            "--image-display-duration=0",
             "--ad-lavc-threads=1",
             "--idle=yes",
             "--no-terminal",

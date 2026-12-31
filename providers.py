@@ -42,6 +42,10 @@ HEADERS = {
     )
 }
 
+# Reused HTTP Keep-Alive session (avoids repeated TLS handshakes & cuts CPU/latency)
+_HTTP = requests.Session()
+_HTTP.headers.update(HEADERS)
+
 FAVORITES_FILE = os.path.join(_app_dir(), "favorites.json")
 CONFIG_FILE = os.path.join(_app_dir(), "config.json")
 
@@ -158,7 +162,7 @@ BUILTIN_RADIO_STATIONS: List[Track] = [
 def fetch_radiomedved_channels() -> List[Track]:
     """Fetch live channel list directly from radiomedved.ru/api/channels."""
     try:
-        r = requests.get("https://radiomedved.ru/api/channels", headers=HEADERS, timeout=6)
+        r = _HTTP.get("https://radiomedved.ru/api/channels", timeout=6)
         r.raise_for_status()
         items = r.json().get("items", [])
         tracks: List[Track] = []
@@ -187,9 +191,8 @@ def fetch_radiomedved_channels() -> List[Track]:
 def fetch_radiomedved_now_playing(channel_id: str) -> Optional[Tuple[str, str]]:
     """Poll current (track_text, cover_url) on a Radio Medved channel."""
     try:
-        r = requests.get(
+        r = _HTTP.get(
             f"https://radiomedved.ru/api/now-playing?channel={channel_id}",
-            headers=HEADERS,
             timeout=5,
         )
         r.raise_for_status()
@@ -217,7 +220,7 @@ def search_radio_browser(query: str, limit: int = 15) -> List[Track]:
     ]
     for srv in servers:
         try:
-            r = requests.get(
+            r = _HTTP.get(
                 f"{srv}/json/stations/search",
                 params={
                     "name": query,
@@ -226,7 +229,7 @@ def search_radio_browser(query: str, limit: int = 15) -> List[Track]:
                     "order": "clickcount",
                     "reverse": "true",
                 },
-                headers={"User-Agent": "RadioAppLight67/1.0"},
+                headers={"User-Agent": "RadioAppLight67/1.1"},
                 timeout=6,
             )
             r.raise_for_status()
@@ -328,7 +331,7 @@ def search_ytm_songs(query: str, limit: int = 12) -> List[Track]:
         "query": query,
         "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",  # Songs-only filter
     }
-    r = requests.post(url, json=payload, headers=HEADERS, timeout=8)
+    r = _HTTP.post(url, json=payload, timeout=8)
     r.raise_for_status()
     data = r.json()
 
@@ -404,7 +407,7 @@ def resolve_spotify_input(query: str) -> Tuple[str, List[Track]]:
     # Expand spotify.link short URLs automatically
     if "spotify.link/" in query or "spoti.fi/" in query:
         try:
-            resp = requests.get(query, headers=HEADERS, timeout=8, allow_redirects=True)
+            resp = _HTTP.get(query, timeout=8, allow_redirects=True)
             query = resp.url
         except Exception:
             pass
@@ -413,7 +416,7 @@ def resolve_spotify_input(query: str) -> Tuple[str, List[Track]]:
     if m:
         kind, item_id = m.group(1), m.group(2)
         embed_url = f"https://open.spotify.com/embed/{kind}/{item_id}"
-        r = requests.get(embed_url, headers=HEADERS, timeout=10)
+        r = _HTTP.get(embed_url, timeout=10)
         r.raise_for_status()
         nm = re.search(
             r'<script[^>]*id="__NEXT_DATA__"[^>]*>(.*?)</script>', r.text, re.DOTALL

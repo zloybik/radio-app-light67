@@ -12,4 +12,5 @@ dist/
 # Local user state & logs
 config.json
 favorites.json
+playlists.json
 *.log

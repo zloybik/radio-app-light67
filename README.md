@@ -52,6 +52,9 @@ Modern music apps wrap an entire Chromium browser just to decode an audio stream
   - **Off by default** (0% overhead). Zero external libraries — talks directly to Discord's local Windows Named Pipe.
   - Displays `Listening` status with **real album cover art** and track progress timer.
   - **Right-click `RPC`** in the header to set your own custom Discord Application ID.
+- **📂 Full Local Playlist System & 1-Click Importer (`PLAYLISTS ★`)**
+  - Built-in **★ Liked Songs** + unlimited custom playlists (create, rename, delete, right-click any track to add).
+  - **Import directly** from Spotify playlists/albums, SoundCloud Likes (`soundcloud.com/<user>/likes`) & sets, Exportify Spotify Liked Songs `.csv`, `.m3u/.m3u8`, or `.txt` — plus `SAVE PL` button on Spotify & SoundCloud tabs.
 - **🔄 Full Automatic Self-Updater**
   - Checks GitHub Releases silently on startup, pops up a dark **Changelog** notification (`UPDATE NOW` / `LATER`), downloads the new `.exe` with a live progress bar, atomically replaces itself, and relaunches automatically — zero manual steps.
 - **⏱️ Extras**
@@ -67,7 +70,8 @@ Modern music apps wrap an entire Chromium browser just to decode an audio stream
 4. **Dual-Process Working Set Trim (`⚡ RAM`)** — runs Python `gc.collect()` and `SetProcessWorkingSetSize(-1, -1)` on both UI and `mpv`, slashing active RAM down to **~5–15 MB**.
 5. **Zero-Render Sleep on Minimize** — minimizing the window pauses UI timers and trims memory immediately.
 6. **Lazy `yt-dlp` + Next-Track Pre-Resolve** — `yt-dlp` is never imported until you touch Spotify/SoundCloud, and the next playlist track is silently pre-resolved in the background for instant skipping.
-7. **Native Windows 11 Dark Titlebar** — styled via Win32 `DwmSetWindowAttribute` with zero GPU overhead.
+7. **HTTP Keep-Alive Pooling + Tuned GC + Bounded LRU Cache** — reuses TLS sockets for zero handshake spam, raises cyclic GC thresholds so Python never pauses mid-game, and auto-trims RAM after every track start.
+8. **Native Windows 11 Dark Titlebar** — styled via Win32 `DwmSetWindowAttribute` with zero GPU overhead.
 
 ---
 
