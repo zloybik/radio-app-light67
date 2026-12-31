@@ -54,7 +54,8 @@ Modern music apps wrap an entire Chromium browser just to decode an audio stream
   - **Right-click `RPC`** in the header to set your own custom Discord Application ID.
 - **📂 Full Local Playlist System & 1-Click Importer (`PLAYLISTS ★`)**
   - Built-in **★ Liked Songs** + unlimited custom playlists (create, rename, delete, right-click any track to add).
-  - **Import directly** from Spotify playlists/albums, SoundCloud Likes (`soundcloud.com/<user>/likes`) & sets, Exportify Spotify Liked Songs `.csv`, `.m3u/.m3u8`, or `.txt` — plus `SAVE PL` button on Spotify & SoundCloud tabs.
+  - **Direct Spotify Account Sync (OAuth PKCE)**: 1-click browser login syncs **all Liked Songs + all private & public playlists** directly into Light 67 (zero extra dependencies, 0% idle CPU).
+  - Also imports Spotify playlist/album URLs, SoundCloud Likes (`soundcloud.com/<user>/likes`) & sets, Exportify `.csv`, `.m3u/.m3u8`, or `.txt` — plus `SAVE PL` button on Spotify & SoundCloud tabs.
 - **🔄 Full Automatic Self-Updater**
   - Checks GitHub Releases silently on startup, pops up a dark **Changelog** notification (`UPDATE NOW` / `LATER`), downloads the new `.exe` with a live progress bar, atomically replaces itself, and relaunches automatically — zero manual steps.
 - **⏱️ Extras**

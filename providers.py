@@ -595,6 +595,7 @@ def load_config() -> dict:
         "eq": "FLAT",
         "discord_rpc": False,
         "discord_client_id": "",
+        "spotify_client_id": "",
     }
     if not os.path.isfile(CONFIG_FILE):
         return defaults

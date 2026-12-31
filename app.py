@@ -25,6 +25,7 @@ from engine import (
 )
 from hotkeys import GlobalHotkeys
 from playlists import LIKED_NAME, PlaylistManager, import_from_file, import_from_url
+from spotify_sync import REDIRECT_URI as SPOTIFY_REDIRECT_URI, sync_spotify_account
 from updater import (
     APP_VERSION,
     UpdateInfo,
@@ -1067,7 +1068,7 @@ class Light67App:
     def open_import_modal(self) -> None:
         win = tk.Toplevel(self.root)
         win.title("Import Playlists & Liked Songs")
-        win.geometry("480x270")
+        win.geometry("500x365")
         win.resizable(False, False)
         win.configure(bg=BG_ROOT)
         win.transient(self.root)
@@ -1110,16 +1111,83 @@ class Light67App:
         to_liked_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             body,
-            text="Import directly into ★ Liked Songs (instead of creating a new playlist)",
+            text="Import URL/File directly into ★ Liked Songs (instead of new playlist)",
             variable=to_liked_var,
             bg=BG_ROOT, fg=FG_DIM, selectcolor=BG_INPUT,
             activebackground=BG_ROOT, activeforeground=FG_TEXT, font=FONT_SMALL,
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(anchor="w", pady=(0, 10))
 
-        status_var = tk.StringVar(value="Tip: export Spotify Liked Songs via exportify.net -> Import File (.csv)")
+        # Spotify Account Direct Sync (OAuth PKCE)
+        tk.Frame(body, bg=BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(0, 8))
         tk.Label(
-            body, textvariable=status_var, bg=BG_ROOT, fg=ACCENT_GOLD, font=FONT_SMALL, anchor="w", wraplength=440
+            body,
+            text="Spotify Account Sync (Liked Songs + All Private/Public Playlists):",
+            bg=BG_ROOT, fg=ACCENT_SPOTIFY, font=FONT_BOLD, anchor="w",
         ).pack(fill=tk.X)
+        tk.Label(
+            body,
+            text=f"Redirect URI: {SPOTIFY_REDIRECT_URI}  (developer.spotify.com/dashboard)",
+            bg=BG_ROOT, fg=FG_MUTED, font=FONT_SMALL, anchor="w",
+        ).pack(fill=tk.X, pady=(1, 4))
+
+        sp_row = tk.Frame(body, bg=BG_ROOT)
+        sp_row.pack(fill=tk.X, pady=(0, 8))
+        cid_var = tk.StringVar(value=str(self.config.get("spotify_client_id", "")))
+        tk.Entry(
+            sp_row, textvariable=cid_var, bg=BG_INPUT, fg=FG_TEXT,
+            insertbackground=ACCENT_SPOTIFY, relief=tk.FLAT, font=FONT_MONO,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4, padx=(0, 6))
+
+        status_var = tk.StringVar(value="Paste Spotify/SoundCloud URL, pick CSV/M3U, or enter Spotify Client ID to sync.")
+        tk.Label(
+            body, textvariable=status_var, bg=BG_ROOT, fg=ACCENT_GOLD, font=FONT_SMALL, anchor="w", wraplength=460
+        ).pack(fill=tk.X)
+
+        def do_spotify_account_sync() -> None:
+            cid = cid_var.get().strip()
+            if not cid:
+                status_var.set("Paste your Spotify App Client ID first (from developer.spotify.com/dashboard).")
+                return
+            self.config["spotify_client_id"] = cid
+            self._persist_config()
+            btn_sp_sync.configure(state=tk.DISABLED, text="SYNCING...")
+            btn_url.configure(state=tk.DISABLED)
+
+            def on_stat(msg: str) -> None:
+                self.root.after(0, lambda m=msg: status_var.set(m))
+
+            def worker():
+                try:
+                    liked, pl_dict = sync_spotify_account(cid, on_status=on_stat)
+                    def apply_all():
+                        added_liked = self.pl_manager.add_tracks(LIKED_NAME, liked)
+                        pl_count = 0
+                        for pname, ptracks in pl_dict.items():
+                            target = pname if pname in self.pl_manager.playlists else self.pl_manager.create(pname)
+                            self.pl_manager.add_tracks(target, ptracks)
+                            pl_count += 1
+                        self.active_playlist_name = LIKED_NAME
+                        self._sync_active_playlist_view()
+                        self.now_sub_var.set(
+                            f"Spotify Sync complete: +{added_liked} Liked Songs & {pl_count} playlists!"
+                        )
+                        win.destroy()
+                    self.root.after(0, apply_all)
+                except Exception as exc:
+                    err = str(exc)
+                    def fail():
+                        status_var.set(f"Sync failed: {err[:75]}")
+                        btn_sp_sync.configure(state=tk.NORMAL, text="SYNC ACCOUNT")
+                        btn_url.configure(state=tk.NORMAL)
+                    self.root.after(0, fail)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        btn_sp_sync = tk.Button(
+            sp_row, text="SYNC ACCOUNT", command=do_spotify_account_sync,
+            bg=ACCENT_SPOTIFY, fg="#06120a", relief=tk.FLAT, font=FONT_BOLD, padx=10, pady=4, cursor="hand2",
+        )
+        btn_sp_sync.pack(side=tk.LEFT)
 
         btns = tk.Frame(win, bg=BG_CARD, padx=14, pady=10)
         btns.pack(fill=tk.X, side=tk.BOTTOM)
