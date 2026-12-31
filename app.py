@@ -2668,6 +2668,10 @@ class Light67App:
             anchor="w",
         ).pack(fill=tk.X, pady=(2, 0))
 
+        # Footer Buttons (pack BEFORE body so long changelogs never push buttons off-screen)
+        btns = tk.Frame(win, bg=BG_CARD, padx=14, pady=10)
+        btns.pack(fill=tk.X, side=tk.BOTTOM)
+
         # Changelog body
         body = tk.Frame(win, bg=BG_ROOT, padx=14, pady=10)
         body.pack(fill=tk.BOTH, expand=True)
@@ -2681,6 +2685,23 @@ class Light67App:
             anchor="w",
         ).pack(fill=tk.X, pady=(0, 4))
 
+        # Progress bar + status (pack bottom of body BEFORE text_wrap so they stay visible)
+        prog_canvas = tk.Canvas(body, height=6, bg=BG_INPUT, highlightthickness=0)
+        prog_canvas.pack(side=tk.BOTTOM, fill=tk.X)
+        prog_fill = prog_canvas.create_rectangle(0, 0, 0, 6, fill=ACCENT_CYAN, width=0)
+
+        status_var = tk.StringVar(
+            value="Click UPDATE NOW to automatically install and restart."
+        )
+        tk.Label(
+            body,
+            textvariable=status_var,
+            bg=BG_ROOT,
+            fg=ACCENT_CYAN,
+            font=FONT_SMALL,
+            anchor="w",
+        ).pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 4))
+
         text_wrap = tk.Frame(
             body, bg=BG_LIST,
             highlightbackground=BORDER_SUBTLE, highlightthickness=1,
@@ -2692,6 +2713,7 @@ class Light67App:
 
         txt = tk.Text(
             text_wrap,
+            height=8,
             bg=BG_LIST,
             fg=FG_TEXT,
             relief=tk.FLAT,
@@ -2706,27 +2728,6 @@ class Light67App:
         txt.configure(state=tk.DISABLED)
         txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.config(command=txt.yview)
-
-        # Progress bar + status
-        status_var = tk.StringVar(
-            value="Click UPDATE NOW to automatically install and restart."
-        )
-        tk.Label(
-            body,
-            textvariable=status_var,
-            bg=BG_ROOT,
-            fg=ACCENT_CYAN,
-            font=FONT_SMALL,
-            anchor="w",
-        ).pack(fill=tk.X, pady=(8, 4))
-
-        prog_canvas = tk.Canvas(body, height=6, bg=BG_INPUT, highlightthickness=0)
-        prog_canvas.pack(fill=tk.X)
-        prog_fill = prog_canvas.create_rectangle(0, 0, 0, 6, fill=ACCENT_CYAN, width=0)
-
-        # Footer Buttons
-        btns = tk.Frame(win, bg=BG_CARD, padx=14, pady=10)
-        btns.pack(fill=tk.X, side=tk.BOTTOM)
 
         btn_later = tk.Button(
             btns,

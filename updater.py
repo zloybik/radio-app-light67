@@ -19,7 +19,7 @@ from typing import Callable, Optional, Tuple
 
 import requests
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "zloybik/radio-app-light67"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
