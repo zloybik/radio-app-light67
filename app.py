@@ -1098,25 +1098,74 @@ class Light67App:
         body = tk.Frame(win, bg=BG_ROOT, padx=14, pady=10)
         body.pack(fill=tk.BOTH, expand=True)
 
-        # --- SECTION 1: Easiest 1-Click Liked Songs via Exportify CSV ---
+        # --- SECTION 1: Easiest 1-Click Liked Songs via Exportify Auto-Import ---
         tk.Label(
             body,
-            text="1. EASIEST — Import Spotify Liked Songs (No API Key Needed):",
+            text="1. EASIEST — Auto-Import Spotify Liked Songs / Playlists (Free & Premium):",
             bg=BG_ROOT, fg=ACCENT_GOLD, font=FONT_BOLD, anchor="w",
         ).pack(fill=tk.X)
         tk.Label(
             body,
-            text="Step 1: Open Exportify & click Export on Liked Songs -> Step 2: Select the downloaded .csv file.",
+            text="Click button -> Log in on Exportify -> Click 'Export'. Light 67 auto-imports the downloaded .csv!",
             bg=BG_ROOT, fg=FG_DIM, font=FONT_SMALL, anchor="w",
         ).pack(fill=tk.X, pady=(1, 6))
 
         exp_row = tk.Frame(body, bg=BG_ROOT)
         exp_row.pack(fill=tk.X, pady=(0, 10))
 
+        watch_stop = threading.Event()
+        win.bind("<Destroy>", lambda _e: watch_stop.set())
+
+        def start_exportify_auto_sync() -> None:
+            downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+            start_ts = time.time()
+            webbrowser.open("https://exportify.net/")
+            status_var.set("Watching Downloads for Exportify .csv... Click Export in your browser!")
+            btn_exp.configure(text="WATCHING DOWNLOADS...", state=tk.DISABLED)
+
+            def watcher():
+                deadline = time.monotonic() + 180.0
+                while not watch_stop.is_set() and time.monotonic() < deadline:
+                    try:
+                        if os.path.isdir(downloads):
+                            newest = None
+                            newest_mt = start_ts
+                            for fn in os.listdir(downloads):
+                                if not fn.lower().endswith(".csv"):
+                                    continue
+                                full = os.path.join(downloads, fn)
+                                mt = os.path.getmtime(full)
+                                if mt > newest_mt and os.path.getsize(full) > 40:
+                                    newest = full
+                                    newest_mt = mt
+                            if newest:
+                                time.sleep(0.5)
+                                try:
+                                    name, tracks = import_from_file(newest)
+                                    if tracks:
+                                        watch_stop.set()
+                                        self.root.after(0, lambda n=name, t=tracks: finish_import(n, t))
+                                        return
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+                if not watch_stop.is_set():
+                    self.root.after(
+                        0,
+                        lambda: (
+                            btn_exp.configure(text="1) AUTO-SYNC VIA EXPORTIFY", state=tk.NORMAL),
+                            status_var.set("Watch timed out. You can still pick the .csv manually."),
+                        ),
+                    )
+
+            threading.Thread(target=watcher, daemon=True).start()
+
         btn_exp = tk.Button(
             exp_row,
-            text="1) OPEN EXPORTIFY.NET",
-            command=lambda: webbrowser.open("https://exportify.net/"),
+            text="1) AUTO-SYNC VIA EXPORTIFY",
+            command=start_exportify_auto_sync,
             bg=ACCENT_SPOTIFY, fg="#06120a", relief=tk.FLAT,
             font=FONT_BOLD, padx=10, pady=5, cursor="hand2",
         )
@@ -1124,7 +1173,7 @@ class Light67App:
 
         btn_file = tk.Button(
             exp_row,
-            text="2) PICK .CSV / .M3U / .TXT FILE",
+            text="OR PICK .CSV / .M3U FILE",
             bg=BG_BTN, fg=ACCENT_GOLD, activebackground=BG_BTN_HOVER,
             relief=tk.FLAT, font=FONT_BOLD, padx=10, pady=5, cursor="hand2",
         )
